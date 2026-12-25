@@ -1,0 +1,25 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local workspaces and scratch artifacts
+/_backup_p0/
+/cutlens-ws/
+/cutlens_ws*/
+/ws*/
+/vlm_exp/
+*.mp4
+/plan.json
+/.json

@@ -1,0 +1,2756 @@
+"""成片渲染：按剪辑计划切段、插入转场素材、合成输出。
+
+计划 = AI（MiMo）写的 JSON（支持多源混剪：每段可指定 video）：
+{
+  "video": "默认视频路径或 video_id（可省略，若每段都写 video）",
+  "intent": "一句话意图",
+  "segments": [
+    {"video": "片段来源（可省略）", "start_t": 0.0, "end_t": 2.0,
+     "reason": "开场", "transition_after": "素材id或省略"}
+  ]
+}
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from cutlens.assets import get_asset
+from cutlens.events import EventStore
+from cutlens.index import FrameIndex
+from cutlens.matte import (
+    MatteError,
+    find_cached_matte,
+    list_mattes,
+    matte_target_label,
+    normalize_matte_spec,
+    resolve_background,
+)
+from cutlens.progress import Progress, estimate_render_line
+from cutlens.subtitles import (
+    SubtitleError,
+    analyze_subtitles,
+    burn_subtitles_video,
+    load_subtitle_config,
+    overlay_filter_step,
+    overlay_fragment_extra_inputs,
+    render_subtitle_overlays,
+)
+from cutlens.video import VideoInfo, probe_video, require_ffmpeg
+from cutlens.workspace import Workspace
+
+
+class PlanError(ValueError):
+    pass
+
+
+@dataclass
+class Segment:
+    start_t: float
+    end_t: float
+    reason: str
+    transition_after: str | None
+    video: str | None = None
+    matte: dict[str, Any] | None = None
+
+
+def load_plan(path: Path) -> dict[str, Any]:
+    # utf-8-sig：容忍 PowerShell 等工具写出的 BOM 头
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise PlanError("计划必须是 JSON 对象")
+    segs = data.get("segments")
+    if not isinstance(segs, list) or not segs:
+        raise PlanError("计划缺少 segments（至少一条）")
+    for i, s in enumerate(segs):
+        if not isinstance(s, dict):
+            raise PlanError(f"segments[{i}] 必须是对象")
+        try:
+            start, end = float(s["start_t"]), float(s["end_t"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise PlanError(f"segments[{i}] 缺少合法的 start_t/end_t") from e
+        if end <= start:
+            raise PlanError(f"segments[{i}] 的 end_t 必须大于 start_t")
+    return data
+
+
+def _segments_of(plan: dict[str, Any]) -> list[Segment]:
+    out: list[Segment] = []
+    for i, s in enumerate(plan["segments"]):
+        matte: dict[str, Any] | None = None
+        if s.get("matte") is not None:
+            try:
+                matte = normalize_matte_spec(s["matte"])
+            except ValueError as e:
+                raise PlanError(f"segments[{i}] matte 字段无效：{e}") from e
+        out.append(
+            Segment(
+                start_t=float(s["start_t"]),
+                end_t=float(s["end_t"]),
+                reason=str(s.get("reason", "")),
+                transition_after=(
+                    str(s["transition_after"]) if s.get("transition_after") else None
+                ),
+                video=(str(s["video"]) if s.get("video") else None),
+                matte=matte,
+            )
+        )
+    return out
+
+
+def _matte_rerun_hint(
+    video_id: str,
+    target: str | None,
+    ws: Workspace,
+    *,
+    targets: list[str] | None = None,
+    exclude: list[str] | None = None,
+) -> str:
+    tlist = list(targets) if targets is not None else ([target] if target else [])
+    parts = [f'cutlens matte {video_id} -w "{ws.root}"']
+    for t in tlist:
+        parts.append(f' --target "{t.replace(chr(34), chr(92) + chr(34))}"')
+    for x in exclude or []:
+        parts.append(f' --exclude "{x.replace(chr(34), chr(92) + chr(34))}"')
+    return "".join(parts)
+
+
+def _matte_missing_message(
+    seg_no: int,
+    video_id: str,
+    target: str | None,
+    ws: Workspace,
+    cached: list[dict[str, Any]],
+    *,
+    targets: list[str] | None = None,
+    exclude: list[str] | None = None,
+) -> str:
+    tlist = list(targets) if targets is not None else ([target] if target else [])
+    if tlist:
+        what = "目标「" + " + ".join(tlist) + "」"
+    else:
+        what = "自动主体"
+    if exclude:
+        what += "（排除「" + " + ".join(exclude) + "」）"
+    has = (
+        "已缓存："
+        + "；".join(
+            f'{c.get("matte_id")} target={matte_target_label(c.get("targets"), c.get("target"))}'
+            + (
+                " exclude=" + "+".join(c.get("exclude") or [])
+                if c.get("exclude")
+                else ""
+            )
+            for c in cached[:5]
+        )
+        if cached
+        else "该视频尚无已缓存蒙版"
+    )
+    return (
+        f"段 {seg_no} 的{what}蒙版未缓存（不会自动下载/推理）。"
+        f"先运行：{_matte_rerun_hint(video_id, target, ws, targets=targets, exclude=exclude)}；{has}"
+    )
+
+
+def _transparent_plan_problem(
+    *,
+    segments: list[Segment],
+    backgrounds: list[tuple[int, str]],
+    out_path: Path,
+    fade_out: float,
+    black_tail: float,
+    music: Path | None,
+) -> str | None:
+    """透明通道导出限制检查；返回问题描述或 None（可直出）。"""
+    trans = [i for i, kind in backgrounds if kind == "transparent"]
+    if not trans:
+        return None
+    if len(segments) != 1 or len(trans) != 1:
+        return (
+            "透明背景导出只支持单段成片（当前计划 "
+            f"{len(segments)} 段 / 透明段 {len(trans)} 个）；请拆出单个 matte 段后再导出"
+        )
+    if segments[0].matte is None:
+        return "透明背景只支持 matte 段"
+    suffix = out_path.suffix.lower()
+    if suffix not in {".mov", ".webm"}:
+        return (
+            "透明背景导出只支持 .mov（ProRes 4444 alpha）或 .webm（VP9 alpha）；"
+            f"当前输出 {out_path.suffix or '(无后缀)'} 不支持透明通道（.mp4 无透明通道）"
+        )
+    if segments[0].transition_after:
+        return "透明背景导出不支持转场：请去掉该段的 transition_after 再导出"
+    if fade_out > 0:
+        return "透明背景导出不支持淡出黑场（fade_out），会破坏透明通道；请设 fade_out=0"
+    if black_tail > 0:
+        return "透明背景导出不支持结尾黑屏（black_tail）；请设 black_tail=0"
+    if music is not None:
+        return "透明背景导出不支持混入配乐（BGM）；请去掉 --music 后再导出"
+    return None
+
+
+def _vframe_args(frames: int | None) -> list[str]:
+    """精确帧数输出：-frames:v 锁帧数；配合 -t frames/fps 保证流时长与帧数一致。"""
+    return ["-frames:v", str(frames)] if frames is not None else []
+
+
+def _encode_matte_cmd(
+    src: Path,
+    start: float,
+    end: float,
+    out: Path,
+    *,
+    src_has_audio: bool,
+    mask_path: Path,
+    background: dict[str, Any],
+    fade_out: float = 0.0,
+    seam_fade_in: float = 0.0,
+    seam_fade_out: float = 0.0,
+    canvas: tuple[int, int],
+    fps: float = 30.0,
+    matte: dict[str, Any] | None = None,
+    mask_start: float | None = None,
+    subtitle_overlays: list[dict[str, Any]] | None = None,
+    frames: int | None = None,
+) -> list[str]:
+    """带 AI 蒙版的片段：源 + alpha 蒙版 + 背景/透明 → alphamerge/overlay。
+
+    matte 提供渲染期效果：feather（蒙版羽化）、outline（描边）、ranges（只在指定段抠像）、
+    hide（时段隐藏）；background.kind == transparent 时输出 ProRes 4444(.mov) 或 VP9 alpha(.webm)。
+    frames 给定时输出恰好 frames 帧（时长 = frames/fps），避免请求时长 × fps 取整漂移。
+    """
+    ffmpeg, _ = require_ffmpeg()
+    cw, ch = canvas
+    dur = max(0.0, end - start)
+    if frames is not None and fps > 0:
+        dur = float(frames) / float(fps)
+    dur_text = f"{dur:.6f}" if frames is not None else f"{dur:.3f}"
+    m = matte or {}
+    feather = float(m.get("feather") or 0.0)
+    outline = m.get("outline")
+    ranges = list(m.get("ranges") or [])
+    hide = list(m.get("hide") or [])
+    transparent = background.get("kind") == "transparent"
+    if transparent and out.suffix.lower() not in {".mov", ".webm"}:
+        raise PlanError(
+            "透明背景导出只支持 .mov（ProRes 4444 alpha）或 .webm（VP9 alpha）；"
+            f"当前输出 {out.suffix or '(无后缀)'} 不支持透明通道（.mp4 无透明通道）"
+        )
+    mask_seek = start if mask_start is None else max(0.0, float(mask_start))
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{start:.3f}",
+        "-i",
+        str(src),
+        "-ss",
+        f"{mask_seek:.3f}",
+        "-i",
+        str(mask_path),
+    ]
+    next_idx = 2
+    audio_idx = 0
+    if not src_has_audio:
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+        audio_idx = next_idx
+        next_idx += 1
+    bg_idx: int | None = None
+    if background["kind"] == "image":
+        cmd += [
+            "-loop",
+            "1",
+            "-framerate",
+            f"{fps:g}",
+            "-i",
+            str(background["path"]),
+        ]
+        bg_idx = next_idx
+        next_idx += 1
+    elif background["kind"] == "video":
+        cmd += ["-stream_loop", "-1", "-i", str(background["path"])]
+        bg_idx = next_idx
+        next_idx += 1
+    sub_ovs = list(subtitle_overlays or [])
+    sub_start = next_idx
+    if sub_ovs:
+        cmd += overlay_fragment_extra_inputs(sub_ovs, fps=fps, duration=dur)
+        next_idx += len(sub_ovs)
+    af_parts: list[str] = []
+    if src_has_audio:
+        af_parts.append("asetpts=PTS-STARTPTS")
+    if src_has_audio and seam_fade_in > 0 and dur > 0:
+        d_in = min(seam_fade_in, dur / 2 if seam_fade_out > 0 else dur)
+        af_parts.append(f"afade=t=in:st=0:d={d_in:.3f}")
+    if src_has_audio and seam_fade_out > 0 and dur > 0:
+        d_out = min(seam_fade_out, dur / 2)
+        af_parts.append(f"afade=t=out:st={max(0.0, dur - d_out):.3f}:d={d_out:.3f}")
+    if transparent:
+        post = "setpts=PTS-STARTPTS"
+    else:
+        post = "setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.5"
+        if fade_out > 0:
+            d = min(fade_out, dur)
+            st = max(0.0, dur - d)
+            post += f",fade=t=out:st={st:.3f}:d={d:.3f}"
+            af_parts.append(f"afade=t=out:st={st:.3f}:d={d:.3f}")
+    if src_has_audio:
+        af_parts.append(f"apad=whole_dur={dur:.3f}")
+    af = ",".join(af_parts)
+
+    mchain = f"[1:v]scale={cw}:{ch},fps={fps:g},format=gray,setpts=PTS-STARTPTS"
+    if feather > 0:
+        mchain += f",gblur=sigma={feather:g}:steps=2"
+
+    def _win_expr(wins: list[Any]) -> str:
+        return "+".join(
+            f"between(t,{float(w[0]):.3f},{float(w[1]):.3f})" for w in wins
+        )
+
+    if ranges:
+        mchain += f",lutyuv=y=255:enable='not({_win_expr(ranges)})'"
+    if hide:
+        mchain += f",lutyuv=y=0:enable='{_win_expr(hide)}'"
+
+    parts: list[str] = [
+        (
+            f"[0:v]scale={cw}:{ch}:force_original_aspect_ratio=decrease,"
+            f"pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2,fps={fps:g},"
+            "setpts=PTS-STARTPTS,format=rgba[fg]"
+        )
+    ]
+    if outline:
+        parts.append(mchain + "[m0]")
+        parts.append("[m0]split=3[ma][mb][mk]")
+        n_dil = max(1, round(float(outline["width"])))
+        parts.append(f"[mb]{','.join(['dilation'] * n_dil)}[md]")
+        parts.append("[md][ma]blend=all_mode=subtract[stroke]")
+        ocol = str(outline["color"]).replace("#", "0x")
+        parts.append(
+            f"color=c={ocol}:s={cw}x{ch}:r={fps:g}:d={dur:.6f},format=rgba[oc]"
+        )
+        parts.append("[oc][stroke]alphamerge[outline_rgba]")
+        parts.append("[fg][mk]alphamerge[keyed]")
+    else:
+        parts.append(mchain + "[m]")
+        parts.append("[fg][m]alphamerge[keyed]")
+
+    if transparent:
+        parts.append(
+            f"color=c=black@0.0:s={cw}x{ch}:r={fps:g}:d={dur:.6f},format=rgba[base]"
+        )
+        if outline:
+            parts.append("[base][outline_rgba]overlay=shortest=1:format=auto[base2]")
+            parts.append(
+                "[base2][keyed]overlay=shortest=1:format=auto,format=rgba,"
+                "setpts=PTS-STARTPTS[vout]"
+            )
+        else:
+            parts.append(
+                "[base][keyed]overlay=shortest=1:format=auto,format=rgba,"
+                "setpts=PTS-STARTPTS[vout]"
+            )
+    else:
+        if background["kind"] == "color":
+            color = str(background["color"]).replace("#", "0x")
+            parts.append(f"color=c={color}:s={cw}x{ch}:r={fps:g}:d={dur:.6f}[bg]")
+        else:
+            assert bg_idx is not None
+            parts.append(
+                f"[{bg_idx}:v]scale={cw}:{ch}:force_original_aspect_ratio=increase,"
+                f"crop={cw}:{ch},fps={fps:g},setpts=PTS-STARTPTS[bg]"
+            )
+        if outline:
+            parts.append("[bg][outline_rgba]overlay=shortest=1:format=auto[bg2]")
+            parts.append(
+                "[bg2][keyed]overlay=shortest=1:format=auto,"
+                "scale=in_range=full:out_range=limited,format=yuv420p,"
+                f"{post}[vout]"
+            )
+        else:
+            parts.append(
+                "[bg][keyed]overlay=shortest=1:format=auto,"
+                "scale=in_range=full:out_range=limited,format=yuv420p,"
+                f"{post}[vout]"
+            )
+    vout_label = "vout"
+    if sub_ovs:
+        for k, ov in enumerate(sub_ovs, start=1):
+            nxt = f"sv{k}"
+            parts.append(
+                overlay_filter_step(sub_start + k - 1, ov, vout_label)
+                + f"[{nxt}]"
+            )
+            vout_label = nxt
+        final_fmt = "rgba" if transparent else "yuv420p"
+        parts.append(f"[{vout_label}]format={final_fmt}[subfinal]")
+        vout_label = "subfinal"
+    fc = ";".join(parts)
+    cmd += [
+        "-filter_complex",
+        fc,
+        "-map",
+        f"[{vout_label}]",
+        "-map",
+        f"{audio_idx}:a:0",
+    ]
+    if af:
+        cmd += ["-af", af]
+    if transparent:
+        suffix = out.suffix.lower()
+        if suffix == ".mov":
+            cmd += [
+                "-c:v",
+                "prores_ks",
+                "-profile:v",
+                "4444",
+                "-pix_fmt",
+                "yuva444p10le",
+                "-vendor",
+                "apl0",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                *_vframe_args(frames),
+                "-t",
+                dur_text,
+                str(out),
+            ]
+        else:
+            cmd += [
+                "-c:v",
+                "libvpx-vp9",
+                "-pix_fmt",
+                "yuva420p",
+                "-b:v",
+                "0",
+                "-crf",
+                "30",
+                "-auto-alt-ref",
+                "0",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "96k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                *_vframe_args(frames),
+                "-t",
+                dur_text,
+                str(out),
+            ]
+    else:
+        cmd += [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-t",
+            f"{dur:.3f}",
+            str(out),
+        ]
+    return cmd
+
+
+def _encode_cmd(
+    src: Path,
+    start: float,
+    end: float,
+    out: Path,
+    *,
+    src_has_audio: bool,
+    fade_out: float = 0.0,
+    seam_fade_in: float = 0.0,
+    seam_fade_out: float = 0.0,
+    canvas: tuple[int, int] | None = None,
+    fps: float = 30.0,
+    frames: int | None = None,
+) -> list[str]:
+    ffmpeg, _ = require_ffmpeg()
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{start:.3f}",
+        "-i",
+        str(src),
+    ]
+    if not src_has_audio:
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+    audio_map = "0:a:0" if src_has_audio else "1:a:0"
+    # 帧间隙修复：不用输入 -to（会按容器时长切、视频流常短几十 ms），
+    # 改为输入 -ss + 输出 -t；setpts 归零 + tpad 克隆末帧兜底，concat 接缝不再露黑/卡帧。
+    video_tail = "setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.5"
+    if canvas is not None:
+        cw, ch = canvas
+        # 统一画布 + 居中留边：多源分辨率不一致也能安全 concat（架构师#3）
+        vf = (
+            f"scale={cw}:{ch}:force_original_aspect_ratio=decrease,"
+            f"pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2,fps={fps:g},{video_tail}"
+        )
+    else:
+        vf = f"scale='min(1280,iw)':-2,fps={fps:g},{video_tail}"
+    dur = max(0.0, end - start)
+    if frames is not None and fps > 0:
+        dur = float(frames) / float(fps)
+    dur_text = f"{dur:.6f}" if frames is not None else f"{dur:.3f}"
+    af_parts: list[str] = []
+    if src_has_audio:
+        af_parts.append("asetpts=PTS-STARTPTS")
+    if src_has_audio and seam_fade_in > 0 and dur > 0:
+        d_in = min(seam_fade_in, dur / 2 if seam_fade_out > 0 else dur)
+        af_parts.append(f"afade=t=in:st=0:d={d_in:.3f}")
+    if src_has_audio and seam_fade_out > 0 and dur > 0:
+        d_out = min(seam_fade_out, dur / 2)
+        af_parts.append(f"afade=t=out:st={max(0.0, dur - d_out):.3f}:d={d_out:.3f}")
+    if fade_out > 0:
+        d = min(fade_out, dur)
+        st = max(0.0, dur - d)
+        vf += f",fade=t=out:st={st:.3f}:d={d:.3f}"
+        # 渐隐黑同步淡出音频（此前只 fade 视频，声音是硬掐的）
+        af_parts.append(f"afade=t=out:st={st:.3f}:d={d:.3f}")
+    if src_has_audio:
+        # 音频若比视频/片段短，静音补到 dur；输出 -t 统一截齐
+        af_parts.append(f"apad=whole_dur={dur:.3f}")
+    af = ",".join(af_parts)
+    cmd += [
+        "-map",
+        "0:v:0",
+        "-map",
+        audio_map,
+        "-vf",
+        vf,
+    ]
+    if af:
+        cmd += ["-af", af]
+    cmd += [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        *_vframe_args(frames),
+        "-t",
+        dur_text,
+        str(out),
+    ]
+    return cmd
+
+
+def _run(cmd: list[str], what: str) -> None:
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", check=False
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"{what} 失败：{proc.stderr.strip()[:400]}")
+
+
+def _apply_music(
+    out_path: Path,
+    music: Path,
+    duration: float,
+    *,
+    volume: float,
+    fade_in: float,
+    fade_out: float,
+    start: float,
+    replace: bool,
+) -> None:
+    """成片混 BGM：默认叠加原声（amix 不做归一），replace=True 时只用 BGM。
+
+    volume 只作用 BGM 轨（原声不动）；淡出锚定成片时长；BGM 不够长时静音补齐不循环。
+    """
+    if not music.is_file():
+        raise RuntimeError(f"BGM 文件不存在：{music}")
+    ffmpeg, _ = require_ffmpeg()
+    dur = max(0.0, float(duration))
+    if dur <= 0:
+        return
+    vol = max(0.0, float(volume))
+    fi = max(0.0, min(float(fade_in), dur))
+    fo = max(0.0, min(float(fade_out), dur))
+    st = max(0.0, float(start))
+    chain = [
+        f"atrim=start={st:.3f}:end={st + dur:.3f}",
+        "asetpts=PTS-STARTPTS",
+        "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo",
+        # BGM 比成片短（或 --music-start 偏移后不够长）：尾部静音补齐，不循环
+        f"apad=whole_dur={dur:.3f}",
+        f"volume={vol:.3f}",
+    ]
+    if fi > 0:
+        chain.append(f"afade=t=in:st=0:d={fi:.3f}")
+    if fo > 0:
+        chain.append(f"afade=t=out:st={dur - fo:.3f}:d={fo:.3f}")
+    bgm = "[1:a]" + ",".join(chain) + "[bgm]"
+    if replace:
+        fc = bgm
+        amap = "[bgm]"
+    else:
+        fc = (
+            bgm
+            + ";[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+        )
+        amap = "[aout]"
+    tmp = out_path.with_name(f"{out_path.stem}_music{out_path.suffix}")
+    try:
+        _run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(out_path),
+                "-i",
+                str(music),
+                "-filter_complex",
+                fc,
+                "-map",
+                "0:v:0",
+                "-map",
+                amap,
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-t",
+                f"{dur:.3f}",
+                str(tmp),
+            ],
+            "BGM 混入",
+        )
+        os.replace(tmp, out_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _snap_segments_to_film_beats(
+    segments: list[Segment],
+    beats_film: list[float],
+    source_duration_of: Any,
+    *,
+    max_shift: float = 0.08,
+    min_dur: float = 0.15,
+    log: list[dict[str, Any]] | None = None,
+) -> int:
+    """把成片时间轴的剪口吸附到配乐节拍（--music 时替代源视频节拍）。
+
+    只挪剪口两侧的相邻段入/出点；违例（段长过短/越界）则放弃该刀。返回吸附刀数；
+    传入 log 时逐刀记录「原剪点 / 候选 / 吸附后 / 位移 / 状态」。
+    """
+    if not beats_film:
+        return 0
+    from cutlens.beats import snap_time
+
+    moved = 0
+    cursor = 0.0
+    n = len(segments)
+    for i, seg in enumerate(segments):
+        dur = seg.end_t - seg.start_t
+        boundary = cursor + dur
+        target = snap_time(boundary, beats_film, max_shift=max_shift)
+        delta = target - boundary
+        if abs(delta) > 1e-9:
+            ok = False
+            src_dur = float(source_duration_of(seg))
+            if i < n - 1:
+                nxt = segments[i + 1]
+                ok = (
+                    dur + delta >= min_dur
+                    and nxt.end_t - (nxt.start_t + delta) >= min_dur
+                    and seg.end_t + delta <= src_dur
+                    and nxt.start_t + delta >= 0
+                    and seg.end_t + delta > seg.start_t
+                    and nxt.start_t + delta < nxt.end_t
+                )
+                if ok:
+                    seg.end_t = round(seg.end_t + delta, 3)
+                    nxt.start_t = round(nxt.start_t + delta, 3)
+            else:
+                ok = (
+                    dur + delta >= min_dur
+                    and seg.end_t + delta <= src_dur
+                    and seg.end_t + delta > seg.start_t
+                )
+                if ok:
+                    seg.end_t = round(seg.end_t + delta, 3)
+            if ok:
+                dur += delta
+                moved += 1
+                if log is not None:
+                    log.append(
+                        {
+                            "seg": i + 1,
+                            "cut": "seam_after",
+                            "before": round(boundary, 3),
+                            "candidate": round(target, 3),
+                            "after": round(boundary + delta, 3),
+                            "shift": round(delta, 3),
+                            "candidate_shift": round(delta, 3),
+                            "status": "snapped",
+                            "reason": "music",
+                        }
+                    )
+            elif log is not None:
+                log.append(
+                    {
+                        "seg": i + 1,
+                        "cut": "seam_after",
+                        "before": round(boundary, 3),
+                        "candidate": round(target, 3),
+                        "after": round(boundary, 3),
+                        "shift": 0.0,
+                        "candidate_shift": round(delta, 3),
+                        "status": "abandoned",
+                        "reason": "吸附后越界或段长不足，放弃吸附（保持原剪点）",
+                    }
+                )
+        cursor += dur
+    return moved
+
+
+def _emit_event(ev: EventStore | None, step: str, message: str, **kwargs: Any) -> None:
+    if ev is not None:
+        ev.emit(step, message, **kwargs)
+
+
+def _apply_snapping(
+    ws: Workspace,
+    index: FrameIndex,
+    segments: list[Segment],
+    *,
+    default_video_id: str | None,
+    src_of: Any,
+    ev: EventStore | None,
+    snap_beats: bool,
+    snap_motion: bool,
+    music: Path | None,
+    music_start: float,
+    fps: float = 30.0,
+) -> dict[str, Any]:
+    """就地完成剪点吸附（配乐节拍 / 源节拍 / 静止点 + 首尾联动）。
+
+    render_plan 与 dry_run_plan 共用本函数——dry-run 的吸附结果与真实渲染一致。
+    配乐存在时先用 music.inspect 分析拍格：高/中置信用网格拍（先量化到成片帧格再减
+    music_start 偏移，避免吸到帧格之间来回抖），否则回退能量拍。
+    返回 {"snaps": [...], "film_beats": [...], "music_offset": float, "music_grid": dict | None}。
+    """
+    snaps: list[dict[str, Any]] = []
+    beats_cache: dict[str, list[float]] = {}
+    motion_cache: dict[str, list[float]] = {}
+    film_beats: list[float] = []
+    music_offset = 0.0
+    music_grid: dict[str, Any] | None = None
+    if music is not None:
+        from cutlens.music import MusicInspectError, inspect_music_file
+
+        try:
+            music_grid = inspect_music_file(str(music))
+        except MusicInspectError:
+            music_grid = None
+
+    def _snap_point(
+        t: float, seg_video: str, use_beat: bool, seg_has_audio: bool
+    ) -> float:
+        from cutlens.beats import snap_time
+
+        if use_beat and seg_has_audio:
+            from cutlens.beats import compute_beats
+
+            if seg_video not in beats_cache:
+                beats_cache[seg_video] = compute_beats(
+                    ws, index.resolve_video(seg_video)
+                )["beats_t"]
+            s = snap_time(t, beats_cache[seg_video])
+            if s != t:
+                return s
+        if snap_motion:
+            from cutlens.motion import motion_zero_times
+
+            if seg_video not in motion_cache:
+                motion_cache[seg_video] = motion_zero_times(
+                    ws, index.resolve_video(seg_video)
+                )
+            s = snap_time(t, motion_cache[seg_video])
+            if s != t:
+                return s
+        return t
+
+    use_music_beats = snap_beats and music is not None
+    if use_music_beats and music is not None:
+        shift = max(0.0, float(music_start))
+        trustworthy = bool(
+            music_grid and music_grid.get("grid_trusted") and music_grid.get("beats_t")
+        )
+        if trustworthy and music_grid is not None and fps > 0:
+            # 拍格先量化到成片帧格（配乐时间轴），再减起点偏移；目标剪点落在帧边界上
+            for b in music_grid["beats_t"]:
+                q = round(float(b) * fps) / fps - shift
+                if q >= 0 and (not film_beats or q > film_beats[-1] + 1e-9):
+                    film_beats.append(round(q, 6))
+        else:
+            from cutlens.beats import compute_beats_from_file
+
+            music_beats = compute_beats_from_file(str(music))["beats_t"]
+            film_beats = [round(b - shift, 3) for b in music_beats if b - shift >= 0]
+        music_offset = shift
+
+        def _seg_src_duration(seg: Segment) -> float:
+            key = seg.video or default_video_id
+            return src_of(key)[1].duration if key else 0.0
+
+        music_log: list[dict[str, Any]] = []
+        moved = _snap_segments_to_film_beats(
+            segments, film_beats, _seg_src_duration, log=music_log
+        )
+        snaps.extend(music_log)
+        _emit_event(
+            ev,
+            "render.snap_beats",
+            f"按配乐节拍吸附 {moved} 刀（配乐起点偏移 {shift:g}s，可用节拍 {len(film_beats)} 个）",
+            detail={
+                "moved": moved,
+                "beats": len(film_beats),
+                "offset": shift,
+                "source": "music",
+            },
+        )
+
+    beat_for_source = snap_beats and not use_music_beats
+    if beat_for_source or snap_motion:
+        orig_bounds = [(s.start_t, s.end_t) for s in segments]
+        attempted: dict[tuple[int, str], dict[str, float]] = {}
+        for i, seg in enumerate(segments):
+            seg_video = seg.video or default_video_id
+            if seg_video is None:
+                continue
+            _, _, seg_audio = src_of(seg_video)
+            orig = orig_bounds[i]
+            cand_start = _snap_point(seg.start_t, seg_video, beat_for_source, seg_audio)
+            cand_end = _snap_point(seg.end_t, seg_video, beat_for_source, seg_audio)
+            seg.start_t, seg.end_t = cand_start, cand_end
+            if cand_start != orig[0]:
+                attempted[(i + 1, "start")] = {
+                    "before": orig[0],
+                    "candidate": cand_start,
+                }
+            if cand_end != orig[1]:
+                attempted[(i + 1, "end")] = {"before": orig[1], "candidate": cand_end}
+            if seg.end_t - seg.start_t < 0.05:
+                seg.start_t, seg.end_t = orig
+                _emit_event(
+                    ev,
+                    "render.snap_skip",
+                    f"段 {i + 1} 吸附会吸成负段长，保持原剪点",
+                    level="warn",
+                )
+            elif (seg.start_t, seg.end_t) != orig:
+                _emit_event(
+                    ev,
+                    "render.snap",
+                    f"段 {i + 1} 剪点吸附 {orig[0]:.2f}~{orig[1]:.2f}s → "
+                    f"{seg.start_t:.2f}~{seg.end_t:.2f}s",
+                    detail={"from": list(orig), "to": [seg.start_t, seg.end_t]},
+                )
+        for i in range(len(segments) - 1):
+            a, b = segments[i], segments[i + 1]
+            same_src = (a.video or default_video_id) == (
+                b.video or default_video_id
+            )
+            was_contiguous = abs(orig_bounds[i][1] - orig_bounds[i + 1][0]) < 1e-6
+            if same_src and was_contiguous and abs(a.end_t - b.start_t) > 1e-6:
+                a.end_t = b.start_t
+                if a.end_t - a.start_t < 0.05:
+                    a.start_t, a.end_t = orig_bounds[i]
+                    b.start_t, b.end_t = orig_bounds[i + 1]
+                else:
+                    _emit_event(
+                        ev,
+                        "render.snap_link",
+                        f"段 {i + 1}/{i + 2} 首尾联动对齐 → {a.end_t:.2f}s",
+                    )
+        # 尝试过吸附的刀位 → 按最终结果判状态（成功 / 越界或联动回退=放弃）
+        for i, seg in enumerate(segments):
+            o = orig_bounds[i]
+            for cut, orig_t, final_t in (
+                ("start", o[0], seg.start_t),
+                ("end", o[1], seg.end_t),
+            ):
+                att = attempted.get((i + 1, cut))
+                if abs(final_t - orig_t) <= 1e-9:
+                    if att is None:
+                        continue
+                    snaps.append(
+                        {
+                            "seg": i + 1,
+                            "cut": cut,
+                            "before": round(orig_t, 3),
+                            "candidate": round(att["candidate"], 3),
+                            "after": round(orig_t, 3),
+                            "shift": 0.0,
+                            "candidate_shift": round(att["candidate"] - orig_t, 3),
+                            "status": "abandoned",
+                            "reason": "吸附后段长不足/越界或联动回退，放弃吸附（保持原剪点）",
+                        }
+                    )
+                else:
+                    cand = att["candidate"] if att is not None else final_t
+                    snaps.append(
+                        {
+                            "seg": i + 1,
+                            "cut": cut,
+                            "before": round(orig_t, 3),
+                            "candidate": round(cand, 3),
+                            "after": round(final_t, 3),
+                            "shift": round(final_t - orig_t, 3),
+                            "candidate_shift": round(cand - orig_t, 3),
+                            "status": "snapped",
+                            "reason": "snap" if att is not None else "linkage",
+                        }
+                    )
+    return {
+        "snaps": snaps,
+        "film_beats": film_beats,
+        "music_offset": music_offset,
+        "music_grid": music_grid,
+    }
+
+
+def _clamp_segments(
+    segments: list[Segment],
+    *,
+    default_video_id: str | None,
+    src_of: Any,
+    ev: EventStore | None,
+) -> None:
+    """段尾超出源片长时截到片长（与渲染共用，dry-run 也走这里）。"""
+    for i, seg in enumerate(segments):
+        key = seg.video or default_video_id
+        if key is None:
+            continue
+        _, info, _ = src_of(key)
+        if seg.end_t > info.duration + 0.05:
+            _emit_event(
+                ev,
+                "render.clamp",
+                f"段 {i + 1} 超出片长，截到 {info.duration:.2f}s",
+                level="warn",
+            )
+            seg.end_t = info.duration
+
+
+def _plan_frame_schedule(durations: list[float], fps: float, compensate: bool) -> list[int]:
+    """给每个成片 part 分配整数帧数（每段至少 1 帧）。
+
+    compensate=False：逐段独立 round(d*fps)，误差逐段独立、随段数累积；
+    compensate=True：累积帧格取整，第 k 个 part 的结束落在 round(Σd*fps)/fps，
+    每一刀相对请求剪点的偏差 ≤ 半帧，不随段数/时长累积。
+    """
+    frames: list[int] = []
+    if not compensate:
+        for d in durations:
+            frames.append(max(1, round(max(0.0, d) * fps)))
+        return frames
+    cum = 0.0
+    prev = 0
+    for d in durations:
+        cum += max(0.0, d)
+        target = max(prev + 1, round(cum * fps))
+        frames.append(target - prev)
+        prev = target
+    return frames
+
+
+def _build_parts(
+    requested: list[tuple[str, float]], fps: float, compensate: bool
+) -> list[dict[str, Any]]:
+    """把 [(type, 请求时长)] 变成带整数帧数的 parts（dry-run 与渲染共用，保证同源）。"""
+    frames_list = _plan_frame_schedule([d for _, d in requested], fps, compensate)
+    parts: list[dict[str, Any]] = []
+    for (ptype, req), fr in zip(requested, frames_list, strict=True):
+        actual = fr / fps
+        parts.append(
+            {
+                "type": ptype,
+                "dur": round(actual, 6),
+                "requested_dur": round(req, 6),
+                "actual_dur": round(actual, 6),
+                "frames": fr,
+                "delta_ms": round((actual - req) * 1000.0, 1),
+            }
+        )
+    return parts
+
+
+def _nearest_beat(t: float, beats: list[float]) -> tuple[float | None, float | None]:
+    if not beats:
+        return None, None
+    b = min(beats, key=lambda x: abs(x - t))
+    return round(b, 3), round((t - b) * 1000.0, 1)
+
+
+def _compact_music_grid(mg: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not mg:
+        return None
+    keys = (
+        "bpm",
+        "bpm_conf",
+        "bpm_conf_score",
+        "grid_t",
+        "bar_t",
+        "first_beat_t",
+        "beat_source",
+        "grid_trusted",
+        "beats_t",
+        "warnings",
+    )
+    return {k: mg.get(k) for k in keys}
+
+
+def _build_cut_timeline(
+    requested: list[tuple[str, float]],
+    parts: list[dict[str, Any]],
+    fps: float,
+    *,
+    music_grid: dict[str, Any] | None = None,
+    music_offset: float = 0.0,
+    compensate: bool = False,
+) -> dict[str, Any]:
+    """成片时间轴：实际接缝 / 请求接缝 / 逐刀请求→实剪偏差 / 配乐拍点误差。
+
+    cuts_fixed：开启帧补偿时，相对「逐段独立取整」改变了落点的刀数。
+    """
+    music_film_beats: list[float] = []
+    if music_grid:
+        for b in music_grid.get("beats_t") or []:
+            t = round(float(b) - music_offset, 3)
+            if t >= 0:
+                music_film_beats.append(t)
+    alt_frames = (
+        _plan_frame_schedule([d for _, d in requested], fps, False)
+        if compensate
+        else []
+    )
+    alt_cum = 0
+    seams_out: list[float] = []
+    seams_planned: list[float] = []
+    cuts: list[dict[str, Any]] = []
+    abs_deltas: list[float] = []
+    beat_errs: list[float] = []
+    cum_frames = 0
+    cum_req = 0.0
+    seg_no = 0
+    fixed_count = 0
+    for j in range(len(parts) - 1):
+        if parts[j]["type"] == "seg":
+            seg_no += 1
+        cum_frames += int(parts[j]["frames"])
+        cum_req += float(requested[j][1])
+        actual_exact = cum_frames / fps
+        seams_out.append(round(actual_exact, 3))
+        seams_planned.append(round(cum_req, 3))
+        delta_ms = round((actual_exact - cum_req) * 1000.0, 1)
+        abs_deltas.append(abs(actual_exact - cum_req))
+        comp_fixed = False
+        if compensate:
+            alt_cum += int(alt_frames[j])
+            if alt_cum != cum_frames:
+                comp_fixed = True
+                fixed_count += 1
+        nearest, beat_err = _nearest_beat(actual_exact, music_film_beats)
+        if beat_err is not None:
+            beat_errs.append(abs(beat_err))
+        cuts.append(
+            {
+                "index": j + 1,
+                "after_part": j,
+                "after_type": parts[j]["type"],
+                "segment": seg_no,
+                "requested_t": round(cum_req, 3),
+                "actual_t": round(actual_exact, 3),
+                "delta_ms": delta_ms,
+                "nearest_beat_t": nearest,
+                "beat_err_ms": beat_err,
+                "comp_fixed": comp_fixed,
+            }
+        )
+    n = len(cuts)
+    stats = {
+        "cuts": n,
+        "max_abs_delta_ms": round(max(abs_deltas) * 1000.0, 1) if abs_deltas else 0.0,
+        "mean_abs_delta_ms": round(sum(abs_deltas) / n * 1000.0, 1) if n else 0.0,
+        "max_abs_beat_err_ms": round(max(beat_errs), 1) if beat_errs else None,
+        "mean_abs_beat_err_ms": (
+            round(sum(beat_errs) / len(beat_errs), 1) if beat_errs else None
+        ),
+    }
+    return {
+        "seams_out": seams_out,
+        "seams_planned": seams_planned,
+        "cuts": cuts,
+        "cuts_fixed": fixed_count,
+        "cut_stats": stats,
+    }
+
+
+def _probe_frames(path: Path) -> int | None:
+    """用 ffprobe 取视频流实际帧数；nb_frames 缺失时回退逐包计数。"""
+    _, ffprobe = require_ffmpeg()
+
+    def _stream_entry(entries: str, extra: list[str]) -> dict[str, Any] | None:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                entries,
+                "-of",
+                "json",
+                *extra,
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            return None
+        streams = data.get("streams") or []
+        if streams and isinstance(streams[0], dict):
+            return streams[0]
+        return None
+
+    st = _stream_entry("stream=nb_frames", [])
+    val = st.get("nb_frames") if st else None
+    if isinstance(val, str) and val.isdigit():
+        return int(val)
+    st = _stream_entry("stream=nb_read_packets", ["-count_packets"])
+    val = st.get("nb_read_packets") if st else None
+    if isinstance(val, str) and val.isdigit():
+        return int(val)
+    return None
+
+
+SEAM_FADE_SEC = 0.05
+AUDIO_NORM_MIN_JUMP_DB = 1.0
+AUDIO_NORM_MAX_ATTEN_DB = 24.0
+AUDIO_NORM_RAMP_IN_SEC = 0.35
+AUDIO_NORM_RAMP_OUT_SEC = 0.45
+
+
+def _normalize_film_audio(out_path: Path, parts: list[dict[str, Any]]) -> int:
+    """跨段响度对齐（默认温和版）：只压较响一侧的接缝边界，不压整段/不碰 BGM。
+
+    以 flow-check 同一套取样窗（接缝前 0.25s / 后段起点 +0.05s 起 0.25s）测两侧 RMS；
+    差 >1dB 时把较响一侧的窗口用 ffmpeg 音量包络平滑压到较静一侧的水平：
+    - 右侧更响：段首压到目标并保持约 0.30s，再用 0.45s 缓升回原音量；
+    - 左侧更响：接缝前 0.35s 缓降，窗口内保持到接缝。
+    仅在原声轨上执行（在 BGM 混入/替换之前），所以 --music-replace 时 BGM 不被压。
+    返回实际调整的接缝数。
+    """
+    from cutlens.flowcheck import _rms_at
+
+    seg_spans: list[tuple[float, float]] = []
+    acc = 0.0
+    for part in parts:
+        dur = max(0.0, float(part.get("dur") or 0.0))
+        if part.get("type") == "seg":
+            seg_spans.append((acc, acc + dur))
+        acc += dur
+    if len(seg_spans) < 2:
+        return 0
+
+    events: list[tuple[float, float, float, float]] = []
+    adjusted = 0
+    for k in range(len(seg_spans) - 1):
+        boundary = seg_spans[k][1]
+        next_start = seg_spans[k + 1][0]
+        l0 = max(0.0, boundary - 0.3)
+        left = _rms_at(out_path, l0, 0.25)
+        right = _rms_at(out_path, next_start + 0.05, 0.25)
+        if left <= 1e-5 or right <= 1e-5:
+            continue
+        ldb = 20 * math.log10(left)
+        rdb = 20 * math.log10(right)
+        delta = rdb - ldb
+        if abs(delta) <= AUDIO_NORM_MIN_JUMP_DB:
+            continue
+        adjusted += 1
+        if delta > 0:
+            g = max(-AUDIO_NORM_MAX_ATTEN_DB, ldb - rdb)
+            t_e = next_start + 0.05 + 0.25
+            events.append((next_start, g, t_e, g))
+            events.append((t_e, g, t_e + AUDIO_NORM_RAMP_OUT_SEC, 0.0))
+        else:
+            g = max(-AUDIO_NORM_MAX_ATTEN_DB, rdb - ldb)
+            t_a = max(0.0, l0 - AUDIO_NORM_RAMP_IN_SEC)
+            if l0 > t_a:
+                events.append((t_a, 0.0, l0, g))
+            events.append((l0, g, boundary, g))
+    if not events:
+        return 0
+
+    terms: list[str] = []
+    for t0, db0, t1, db1 in events:
+        if t1 <= t0:
+            continue
+        if db1 == db0:
+            terms.append(f"if(between(t,{t0:.4f},{t1:.4f}),{db0:.3f},0)")
+        else:
+            span = t1 - t0
+            terms.append(
+                f"if(between(t,{t0:.4f},{t1:.4f}),"
+                f"{db0:.3f}+({db1:.3f}-{db0:.3f})*(t-{t0:.4f})/{span:.4f},0)"
+            )
+    expr = "pow(10,(" + "+".join(terms) + ")/20)"
+    ffmpeg, _ = require_ffmpeg()
+    film_dur = probe_video(out_path).duration
+    tmp = out_path.with_name(f"{out_path.stem}_norm{out_path.suffix}")
+    try:
+        _run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(out_path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                # asetnsamples=64：volume 的 eval=frame 每帧才取值，细帧才能让 50ms 级包络准确
+                "-af",
+                f"asetnsamples=n=64:p=0,volume=volume='{expr}':eval=frame",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-t",
+                f"{film_dur:.3f}",
+                str(tmp),
+            ],
+            "响度均衡",
+        )
+        os.replace(tmp, out_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return adjusted
+
+
+def render_plan(
+    ws: Workspace,
+    plan: dict[str, Any],
+    out_path: Path,
+    *,
+    transition_duration: float = 1.0,
+    snap_beats: bool = False,
+    snap_motion: bool = False,
+    out_fps: float | None = None,
+    fps_compensate: bool | None = None,
+    music: Path | None = None,
+    music_volume: float = 0.5,
+    music_fade_in: float = 1.0,
+    music_fade_out: float = 1.5,
+    music_start: float = 0.0,
+    music_replace: bool = False,
+    audio_normalize: bool = True,
+    plan_path: Path | None = None,
+    progress: Progress | None = None,
+    subtitle_files: list[Path] | None = None,
+    subtitle_cues: list[dict[str, Any]] | None = None,
+    subtitle_style: dict[str, Any] | None = None,
+) -> Path:
+    ws.ensure()
+    conn = ws.connect()
+    try:
+        ev = EventStore(conn)
+        index = FrameIndex(ws)
+        segments = _segments_of(plan)
+        default_video_id: str | None = None
+        if plan.get("video"):
+            default_video_id = index.resolve_video(str(plan["video"]))
+
+        src_cache: dict[str, tuple[Path, VideoInfo, bool]] = {}
+
+        def _src_of(video_key: str) -> tuple[Path, VideoInfo, bool]:
+            vid = index.resolve_video(video_key)
+            if vid not in src_cache:
+                row = index.get_video(vid)
+                if row is None:
+                    raise KeyError(f"视频未入索引：{video_key}")
+                p = Path(str(row["path"]))
+                src_cache[vid] = (p, probe_video(p), _probe_has_audio(p))
+            return src_cache[vid]
+
+        intent = str(plan.get("intent", ""))
+        fade_out = float(plan.get("fade_out", 0) or 0)
+        black_tail = float(plan.get("black_tail", 0.5 if fade_out > 0 else 0) or 0)
+        # 默认温和响度均衡只作用原声轨；--music-replace 时原声会被整轨丢弃，直接跳过、不压 BGM
+        apply_norm = bool(audio_normalize) and not music_replace
+        audio_norm_info: dict[str, Any] = {
+            "enabled": bool(audio_normalize),
+            "applied": False,
+            "music_replace": bool(music_replace),
+            "seam_fade_ms": (
+                round(SEAM_FADE_SEC * 1000) if apply_norm else 0
+            ),
+            "max_attenuation_db": AUDIO_NORM_MAX_ATTEN_DB,
+            "seams_adjusted": 0,
+            "skipped_reason": None,
+        }
+        if not audio_normalize:
+            audio_norm_info["skipped_reason"] = "disabled（--no-audio-normalize）"
+        elif music_replace:
+            audio_norm_info["skipped_reason"] = "music-replace（BGM 替换原声，不压 BGM）"
+
+        # 统一画布：按首个源定宽高，所有 part/转场/黑场一致（否则多源 concat 翻车）
+        canvas: tuple[int, int] | None = None
+        primary_fps = 0.0
+        seg0 = segments[0].video or default_video_id if segments else None
+        if seg0:
+            _, info0, _ = _src_of(seg0)
+            primary_fps = info0.fps
+            cw = max(2, min(1280, info0.width)) // 2 * 2
+            ch = max(2, round(info0.height * cw / max(1, info0.width))) // 2 * 2
+            canvas = (cw, ch)
+
+        # 成片帧率：默认跟主素材（≤30），别把 23.976/24fps 硬拉 30 用重复帧补（顿挫，用户体验官实测）
+        if out_fps is None:
+            render_fps = round(min(primary_fps, 30.0), 3) if primary_fps > 0 else 30.0
+        else:
+            render_fps = float(out_fps)
+        if render_fps <= 0:
+            raise PlanError("成片帧率必须大于 0")
+        # 帧补偿默认只在 --fps auto（未显式指定 out_fps）时开启；显式 fps 保持旧行为，可用开关覆盖
+        compensate = (out_fps is None) if fps_compensate is None else bool(fps_compensate)
+
+        total = sum(s.end_t - s.start_t for s in segments)
+        if progress is not None:
+            progress.reset_timer()
+            progress.notice(estimate_render_line(len(segments), total))
+        ev.emit(
+            "render.start",
+            f"开始成片：{len(segments)} 段，计划净时长 {total:.1f}s"
+            + (f"，意图「{intent}」" if intent else ""),
+            detail={
+                "segments": len(segments),
+                "planned_duration": total,
+                "intent": intent,
+            },
+        )
+        snap_info = _apply_snapping(
+            ws,
+            index,
+            segments,
+            default_video_id=default_video_id,
+            src_of=_src_of,
+            ev=ev,
+            snap_beats=snap_beats,
+            snap_motion=snap_motion,
+            music=music,
+            music_start=music_start,
+            fps=render_fps,
+        )
+        _clamp_segments(
+            segments,
+            default_video_id=default_video_id,
+            src_of=_src_of,
+            ev=ev,
+        )
+
+        # matte 只读缓存：提前解析全部段，缺蒙版/背景非法在编码前就失败（不隐式下载/推理）
+        resolved_mattes: dict[int, dict[str, Any]] = {}
+        matte_missing: list[str] = []
+        for i, seg in enumerate(segments):
+            if seg.matte is None:
+                continue
+            seg_video = seg.video or default_video_id
+            if seg_video is None:
+                raise PlanError(f"段 {i + 1} 指定了 matte 但未指定 video")
+            _src_path, src_info, _ = _src_of(seg_video)
+            vid = index.resolve_video(seg_video)
+            bg = None
+            try:
+                bg = resolve_background(seg.matte["background"])
+            except MatteError as e:
+                raise PlanError(f"段 {i + 1} 的 matte 背景无效：{e.message}") from e
+            mres = find_cached_matte(
+                ws,
+                video_id=vid,
+                info=src_info,
+                targets=seg.matte["targets"],
+                exclude=seg.matte["exclude"],
+                model=seg.matte["model"],
+                start_t=seg.start_t,
+                end_t=seg.end_t,
+            )
+            if mres is None:
+                cached = list_mattes(ws, video_id=vid)
+                matte_missing.append(
+                    _matte_missing_message(
+                        i + 1,
+                        vid,
+                        seg.matte["target"],
+                        ws,
+                        cached,
+                        targets=seg.matte["targets"],
+                        exclude=seg.matte["exclude"],
+                    )
+                )
+                continue
+            resolved_mattes[i] = {
+                "result": mres,
+                "background": bg,
+                "spec": seg.matte,
+                "target": seg.matte["target"],
+                "targets": seg.matte["targets"],
+            }
+        if matte_missing:
+            raise PlanError(
+                "成片所需的抠像蒙版未缓存：\n  " + "\n  ".join(matte_missing)
+            )
+
+        subtitle_cfg: dict[str, Any] | None = None
+        try:
+            subtitle_cfg = load_subtitle_config(
+                plan,
+                plan_path=plan_path,
+                extra_files=subtitle_files,
+                extra_cues=subtitle_cues,
+                style_patch=subtitle_style,
+            )
+        except SubtitleError as e:
+            detail = e.message + (f"（{e.hint}）" if e.hint else "")
+            raise PlanError(f"字幕配置无效：{detail}") from e
+
+        # 透明通道：仅支持单段 matte 直出（不经过 parts/concat，避免 alpha 丢失）
+        transparent_problem = _transparent_plan_problem(
+            segments=segments,
+            backgrounds=[
+                (i, str(r["background"].get("kind") or ""))
+                for i, r in resolved_mattes.items()
+            ],
+            out_path=out_path,
+            fade_out=fade_out,
+            black_tail=black_tail,
+            music=music,
+        )
+        if transparent_problem:
+            raise PlanError(transparent_problem)
+        if any(r["background"].get("kind") == "transparent" for r in resolved_mattes.values()):
+            seg = segments[0]
+            seg_video = seg.video or default_video_id
+            if seg_video is None or canvas is None:
+                raise PlanError("透明通道导出缺少有效视频/画布")
+            source, _info, src_has_audio = _src_of(seg_video)
+            mres = resolved_mattes[0]
+            mlabel = matte_target_label(mres["targets"])
+            trans_dur = max(0.0, seg.end_t - seg.start_t)
+            sub_tmp = (
+                tempfile.TemporaryDirectory(prefix="cutlens_subs_")
+                if subtitle_cfg is not None
+                else None
+            )
+            sub_meta: dict[str, Any] | None = None
+            sub_overlays: list[dict[str, Any]] = []
+
+            def _sub_progress(i: int, t: int) -> None:
+                if progress is not None:
+                    progress.update(f"渲染字幕 {i}/{t}…")
+
+            try:
+                if subtitle_cfg is not None and sub_tmp is not None:
+                    if progress is not None:
+                        progress.update("渲染字幕层…", force=True)
+                    prep = render_subtitle_overlays(
+                        subtitle_cfg,
+                        canvas=canvas,
+                        duration=trans_dur,
+                        out_dir=Path(sub_tmp.name),
+                        progress_cb=_sub_progress,
+                    )
+                    sub_meta = prep["meta"]
+                    sub_overlays = prep["overlays"]
+                    if sub_overlays:
+                        ev.emit(
+                            "render.subtitles",
+                            f"烧录字幕 {sub_meta['rendered']}/{sub_meta['count']} 条"
+                            f"（透明通道直出 · 字体 {sub_meta['style']['font']} · {sub_meta['style']['position']}）",
+                            detail={
+                                "count": sub_meta["count"],
+                                "rendered": sub_meta["rendered"],
+                                "files": sub_meta["files"],
+                                "style": sub_meta["style"],
+                                "transparent": True,
+                            },
+                        )
+                    else:
+                        ev.emit(
+                            "render.subtitles",
+                            f"字幕 {sub_meta['count']} 条：无有效可渲染条目（跳过叠加）",
+                            level="warn",
+                        )
+                if progress is not None:
+                    progress.update(
+                        f"透明通道导出 1/1：[{source.name}] "
+                        f"{seg.start_t:.2f}~{seg.end_t:.2f}s（{out_path.suffix.lower()}）",
+                        force=True,
+                    )
+                ev.emit(
+                    "render.segment",
+                    f"切段 1/1：[{source.name}] {seg.start_t:.2f}s ~ {seg.end_t:.2f}s（透明通道直出）",
+                    detail={
+                        "start_t": seg.start_t,
+                        "end_t": seg.end_t,
+                        "reason": seg.reason,
+                        "source": source.name,
+                    },
+                )
+                ev.emit(
+                    "render.matte",
+                    f"段 1 套用抠像蒙版：目标「{mlabel}」（matte_id={mres['result']['matte_id']}）",
+                    detail={
+                        "segment": 1,
+                        "matte_id": mres["result"]["matte_id"],
+                        "target": mres["target"],
+                        "targets": mres["targets"],
+                        "transparent": True,
+                    },
+                )
+                if progress is not None:
+                    progress.update("透明通道编码：ProRes 4444 / VP9 alpha…", force=True)
+                r_start = float(
+                    (mres["result"].get("source_range") or {}).get("start") or 0.0
+                )
+                _run(
+                    _encode_matte_cmd(
+                        source,
+                        seg.start_t,
+                        seg.end_t,
+                        out_path,
+                        src_has_audio=src_has_audio,
+                        mask_path=Path(str(mres["result"]["mask_path"])),
+                        background=mres["background"],
+                        fade_out=0.0,
+                        seam_fade_in=0.0,
+                        seam_fade_out=0.0,
+                        canvas=canvas,
+                        fps=render_fps,
+                        matte=mres["spec"],
+                        mask_start=max(0.0, seg.start_t - r_start),
+                        subtitle_overlays=sub_overlays or None,
+                    ),
+                    "透明通道成片导出",
+                )
+                out_info = probe_video(out_path)
+                trans_audio = dict(audio_norm_info)
+                trans_audio["applied"] = False
+                trans_audio["skipped_reason"] = "transparent 单段直出，不做跨段音频均衡"
+                ev.emit(
+                    "render.audio_normalize",
+                    "音频均衡：跳过（透明通道单段直出，未做跨段均衡）",
+                    detail=trans_audio,
+                )
+                cuts_file = out_path.with_suffix(out_path.suffix + ".cuts.json")
+                trans_frames = _probe_frames(out_path)
+                trans_actual = (
+                    trans_frames / render_fps
+                    if trans_frames is not None
+                    else float(out_info.duration)
+                )
+                trans_planned = (
+                    trans_frames
+                    if trans_frames is not None
+                    else max(1, round(trans_dur * render_fps))
+                )
+                trans_part = {
+                    "type": "seg",
+                    "dur": round(trans_actual, 6),
+                    "requested_dur": round(trans_dur, 6),
+                    "actual_dur": round(trans_actual, 6),
+                    "frames": trans_planned,
+                    "delta_ms": round((trans_actual - trans_dur) * 1000.0, 1),
+                }
+                trans_status = (
+                    "unverified"
+                    if trans_frames is None
+                    else ("ok" if abs(trans_frames - trans_planned) <= 1 else "mismatch")
+                )
+                trans_fc = [
+                    {
+                        "part": 0,
+                        "type": "seg",
+                        "planned": trans_planned,
+                        "actual": trans_frames,
+                        "delta": (
+                            trans_frames - trans_planned
+                            if trans_frames is not None
+                            else None
+                        ),
+                        "status": trans_status,
+                    }
+                ]
+                if trans_status == "mismatch":
+                    ev.emit(
+                        "render.frame_mismatch",
+                        f"透明通道成片实际 {trans_frames} 帧 ≠ 估算 {trans_planned} 帧",
+                        level="warn",
+                        detail=trans_fc[0],
+                    )
+                cuts_payload = {
+                    "schema_version": 3,
+                    "seams_out": [],
+                    "seams_planned": [],
+                    "cuts": [],
+                    "cuts_fixed": 0,
+                    "cut_stats": {
+                        "cuts": 0,
+                        "max_abs_delta_ms": 0.0,
+                        "mean_abs_delta_ms": 0.0,
+                        "max_abs_beat_err_ms": None,
+                        "mean_abs_beat_err_ms": None,
+                    },
+                    "parts": [trans_part],
+                    "snaps": snap_info["snaps"],
+                    "beats_film": snap_info["film_beats"],
+                    "music_offset": snap_info["music_offset"],
+                    "fps_compensate": False,
+                    "music_grid": _compact_music_grid(snap_info.get("music_grid")),
+                    "frame_check": trans_fc,
+                    "frame_mismatches": sum(
+                        1 for c in trans_fc if c["status"] == "mismatch"
+                    ),
+                    "plan": plan,
+                    "plan_path": str(plan_path.resolve()) if plan_path is not None else None,
+                    "mattes": [
+                        {
+                            "segment": 1,
+                            "matte_id": mres["result"]["matte_id"],
+                            "target": mres["target"],
+                            "targets": mres["targets"],
+                            "exclude": mres["spec"]["exclude"],
+                            "mask_path": mres["result"]["mask_path"],
+                            "transparent": True,
+                        }
+                    ],
+                    "subtitles": sub_meta,
+                    "fps": render_fps,
+                    "audio_normalize": trans_audio,
+                    "duration": round(out_info.duration, 3),
+                    "music": None,
+                }
+                cuts_file.write_text(
+                    json.dumps(cuts_payload, ensure_ascii=False), encoding="utf-8"
+                )
+                if progress is not None:
+                    progress.finish(f"渲染完成：{out_path.name} · {out_info.duration:.1f}s")
+                ev.emit(
+                    "render.done",
+                    f"成片完成：{out_path}（时长 {out_info.duration:.1f}s · 透明通道）",
+                    detail={"out": str(out_path), "duration": out_info.duration, "transparent": True},
+                )
+                return out_path
+            finally:
+                if sub_tmp is not None:
+                    sub_tmp.cleanup()
+
+        work = out_path.parent / (out_path.stem + "_parts")
+        work.mkdir(parents=True, exist_ok=True)
+        part_files: list[Path] = []
+        part_meta: list[dict[str, Any]] = []  # [{type, dur}]：接缝/质检按类型取样
+        trans_count = 0
+
+        # 先按请求时长排出全部 part（段/有效转场/黑尾），再统一做帧数分配；
+        # 编码、cuts.json、dry-run 都消费同一份 requested + _build_parts 结果。
+        trans_assets: dict[int, Any] = {}
+        for i, seg in enumerate(segments):
+            if seg.transition_after:
+                asset = get_asset(ws, seg.transition_after)
+                if asset is not None and asset.path.is_file():
+                    trans_assets[i] = asset
+        requested: list[tuple[str, float]] = []
+        for i, seg in enumerate(segments):
+            eff_dur = max(0.0, seg.end_t - seg.start_t)
+            requested.append(("seg", eff_dur))
+            if i in trans_assets:
+                requested.append(
+                    ("transition", min(transition_duration, max(0.2, eff_dur)))
+                )
+        if black_tail > 0:
+            requested.append(("black", black_tail))
+        parts = _build_parts(requested, render_fps, compensate)
+        part_frames = [int(p["frames"]) for p in parts]
+        frame_check: list[dict[str, Any]] = []
+
+        def _verify_part(idx: int, path: Path) -> None:
+            planned = part_frames[idx]
+            actual = _probe_frames(path)
+            if actual is None:
+                status = "unverified"
+            elif abs(actual - planned) <= 1:
+                status = "ok"
+            else:
+                status = "mismatch"
+            entry = {
+                "part": idx,
+                "type": requested[idx][0],
+                "planned": planned,
+                "actual": actual,
+                "delta": (actual - planned) if actual is not None else None,
+                "status": status,
+            }
+            frame_check.append(entry)
+            if status == "mismatch":
+                assert actual is not None
+                ev.emit(
+                    "render.frame_mismatch",
+                    f"片段 {idx} 实际 {actual} 帧 ≠ 计划 {planned} 帧（差 {actual - planned:+d}）",
+                    level="warn",
+                    detail=entry,
+                )
+
+        pi = 0
+
+        for i, seg in enumerate(segments):
+            seg_video = seg.video or default_video_id
+            if seg_video is None:
+                raise PlanError(f"segments[{i}] 未指定 video，计划也没有默认 video")
+            source, _info, src_has_audio = _src_of(seg_video)
+            part = work / f"part_{i:03d}.mp4"
+            if progress is not None:
+                progress.update(
+                    f"切段 {i + 1}/{len(segments)}：[{source.name}] "
+                    f"{seg.start_t:.2f}~{seg.end_t:.2f}s · 已有转场 {trans_count}"
+                )
+            ev.emit(
+                "render.segment",
+                f"切段 {i + 1}/{len(segments)}：[{source.name}] "
+                f"{seg.start_t:.2f}s ~ {seg.end_t:.2f}s"
+                + (f"（{seg.reason}）" if seg.reason else ""),
+                detail={
+                    "start_t": seg.start_t,
+                    "end_t": seg.end_t,
+                    "reason": seg.reason,
+                    "source": source.name,
+                },
+            )
+            mres = resolved_mattes.get(i)
+            if mres is not None:
+                if canvas is None:
+                    raise PlanError("matte 渲染需要有效画布（源视频尺寸缺失）")
+                mlabel = matte_target_label(mres["targets"])
+                ev.emit(
+                    "render.matte",
+                    f"段 {i + 1} 套用抠像蒙版：目标「{mlabel}」"
+                    f"（matte_id={mres['result']['matte_id']}）",
+                    detail={
+                        "segment": i + 1,
+                        "matte_id": mres["result"]["matte_id"],
+                        "target": mres["target"],
+                        "targets": mres["targets"],
+                        "exclude": mres["spec"]["exclude"],
+                    },
+                )
+                range_start = float(
+                    (mres["result"].get("source_range") or {}).get("start") or 0.0
+                )
+                seg_cmd = _encode_matte_cmd(
+                    source,
+                    seg.start_t,
+                    seg.end_t,
+                    part,
+                    src_has_audio=src_has_audio,
+                    mask_path=Path(str(mres["result"]["mask_path"])),
+                    background=mres["background"],
+                    fade_out=(fade_out if i == len(segments) - 1 else 0.0),
+                    seam_fade_in=(
+                        SEAM_FADE_SEC if apply_norm and i > 0 else 0.0
+                    ),
+                    seam_fade_out=(
+                        SEAM_FADE_SEC if apply_norm and i < len(segments) - 1 else 0.0
+                    ),
+                    canvas=canvas,
+                    fps=render_fps,
+                    matte=mres["spec"],
+                    mask_start=max(0.0, seg.start_t - range_start),
+                    frames=part_frames[pi],
+                )
+            else:
+                seg_cmd = _encode_cmd(
+                    source,
+                    seg.start_t,
+                    seg.end_t,
+                    part,
+                    src_has_audio=src_has_audio,
+                    fade_out=(fade_out if i == len(segments) - 1 else 0.0),
+                    seam_fade_in=(
+                        SEAM_FADE_SEC if apply_norm and i > 0 else 0.0
+                    ),
+                    seam_fade_out=(
+                        SEAM_FADE_SEC if apply_norm and i < len(segments) - 1 else 0.0
+                    ),
+                    canvas=canvas,
+                    fps=render_fps,
+                    frames=part_frames[pi],
+                )
+            _run(seg_cmd, f"切段 {i + 1}")
+            _verify_part(pi, part)
+            pi += 1
+            part_files.append(part)
+
+            if seg.transition_after:
+                asset = trans_assets.get(i)
+                if asset is None:
+                    ev.emit(
+                        "render.transition_missing",
+                        f"转场素材 {seg.transition_after} 不存在，跳过",
+                        level="warn",
+                    )
+                else:
+                    tpart = work / f"trans_{i:03d}.mp4"
+                    dur = requested[pi][1]
+                    ev.emit(
+                        "render.transition",
+                        f"插入转场「{asset.name}」（{dur:.1f}s）到段 {i + 1} 之后",
+                        detail={"asset_id": asset.id, "duration": dur},
+                    )
+                    _run(
+                        _encode_cmd(
+                            asset.path,
+                            0.0,
+                            dur,
+                            tpart,
+                            src_has_audio=False,
+                            canvas=canvas,
+                            fps=render_fps,
+                            frames=part_frames[pi],
+                        ),
+                        f"转场 {i + 1}",
+                    )
+                    _verify_part(pi, tpart)
+                    pi += 1
+                    part_files.append(tpart)
+                    trans_count += 1
+                    if progress is not None:
+                        progress.update(
+                            f"切段 {i + 1}/{len(segments)} · 转场 {trans_count} "
+                            f"「{asset.name}」{dur:.1f}s",
+                            force=True,
+                        )
+
+        if black_tail > 0:
+            ffmpeg, _ = require_ffmpeg()
+            if canvas is not None:
+                bw, bh = canvas
+            else:
+                _, last_info, _ = _src_of(segments[-1].video or default_video_id or "")
+                bw = min(1280, last_info.width)
+                bh = round(last_info.height * bw / last_info.width) // 2 * 2
+            black = work / "tail_black.mp4"
+            black_frames = part_frames[pi]
+            black_dur = black_frames / render_fps
+            black_dur_text = f"{black_dur:.6f}"
+            if progress is not None:
+                progress.update(f"结尾黑屏 {black_dur:.1f}s…", force=True)
+            ev.emit("render.black_tail", f"追加结尾黑屏 {black_dur:.1f}s")
+            _run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"color=c=black:s={bw}x{bh}:r={render_fps:g}:d={black_dur:.6f}",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=44100:cl=stereo",
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "20",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    *_vframe_args(black_frames),
+                    "-t",
+                    black_dur_text,
+                    str(black),
+                ],
+                "结尾黑屏",
+            )
+            _verify_part(pi, black)
+            pi += 1
+            part_files.append(black)
+        if pi != len(parts):
+            raise RuntimeError(f"片段计划不一致：已编码 {pi} 段，计划 {len(parts)} 段")
+        part_meta = parts
+
+        concat_list = work / "concat.txt"
+        concat_list.write_text(
+            "".join(f"file '{p.resolve().as_posix()}'\n" for p in part_files),
+            encoding="utf-8",
+        )
+        if progress is not None:
+            progress.update(f"合成 {len(part_files)} 个片段…", force=True)
+        ev.emit("render.concat", f"合成 {len(part_files)} 个片段 → {out_path.name}")
+        ffmpeg, _ = require_ffmpeg()
+        _run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-c",
+                "copy",
+                str(out_path),
+            ],
+            "合成",
+        )
+        if apply_norm:
+            if progress is not None:
+                progress.update("音频均衡：跨段响度对齐…", force=True)
+            adjusted = _normalize_film_audio(out_path, part_meta)
+            audio_norm_info["applied"] = True
+            audio_norm_info["seams_adjusted"] = adjusted
+            ev.emit(
+                "render.audio_normalize",
+                f"音频均衡：对齐 {adjusted} 刀接缝响度 + 接缝 "
+                f"{round(SEAM_FADE_SEC * 1000)}ms 短淡（原声轨，BGM 不压）",
+                detail=audio_norm_info,
+            )
+        elif audio_normalize and music_replace:
+            ev.emit(
+                "render.audio_normalize",
+                "音频均衡：跳过（--music-replace 用 BGM 替换原声，不压 BGM 轨）",
+                detail=audio_norm_info,
+            )
+        else:
+            ev.emit(
+                "render.audio_normalize",
+                "音频均衡：已关闭（--no-audio-normalize）",
+                detail=audio_norm_info,
+            )
+        # 接缝输出时间轴落盘：flow-check 据此在成片上取样（架构师#1）
+        # parts 带类型：flow-check 按"相邻有声段"取样，转场两侧都查（剪辑师残留#1）
+        if music is not None:
+            film_info = probe_video(out_path)
+            if progress is not None:
+                progress.update(
+                    f"BGM {'替换原声' if music_replace else '混入'}：{music.name}…",
+                    force=True,
+                )
+            _apply_music(
+                out_path,
+                music,
+                film_info.duration,
+                volume=music_volume,
+                fade_in=music_fade_in,
+                fade_out=music_fade_out,
+                start=music_start,
+                replace=music_replace,
+            )
+            ev.emit(
+                "render.music",
+                "BGM "
+                + ("替换原声" if music_replace else "混入")
+                + f"：{music.name}（音量 {music_volume:g}，淡入 {music_fade_in:g}s，"
+                f"淡出 {music_fade_out:g}s，起点 {music_start:g}s）",
+                detail={
+                    "music": str(music),
+                    "volume": music_volume,
+                    "fade_in": music_fade_in,
+                    "fade_out": music_fade_out,
+                    "start": music_start,
+                    "replace": music_replace,
+                },
+            )
+        sub_meta: dict[str, Any] | None = None
+        if subtitle_cfg is not None:
+            if canvas is None:
+                raise PlanError("字幕烧录需要有效画布（源视频尺寸缺失）")
+            pre_info = probe_video(out_path)
+            film_dur = float(pre_info.duration or 0.0)
+            if film_dur <= 0:
+                raise PlanError("字幕烧录需要有效成片时长")
+            if progress is not None:
+                progress.update("渲染字幕层…", force=True)
+
+            def _sub_progress(i: int, t: int) -> None:
+                if progress is not None:
+                    progress.update(f"渲染字幕 {i}/{t}…")
+
+            with tempfile.TemporaryDirectory(prefix="cutlens_subs_") as td:
+                prep = render_subtitle_overlays(
+                    subtitle_cfg,
+                    canvas=canvas,
+                    duration=film_dur,
+                    out_dir=Path(td),
+                    progress_cb=_sub_progress,
+                )
+                sub_meta = prep["meta"]
+                if prep["overlays"]:
+                    ev.emit(
+                        "render.subtitles",
+                        f"烧录字幕 {sub_meta['rendered']}/{sub_meta['count']} 条"
+                        f"（字体 {sub_meta['style']['font']} · 字号 {sub_meta['style']['size']}px · "
+                        f"{sub_meta['style']['position']}）",
+                        detail={
+                            "count": sub_meta["count"],
+                            "rendered": sub_meta["rendered"],
+                            "files": sub_meta["files"],
+                            "style": sub_meta["style"],
+                        },
+                    )
+                    if progress is not None:
+                        progress.update(f"烧录字幕 {sub_meta['rendered']} 条…", force=True)
+                    tmp_out = out_path.with_name(out_path.stem + ".subtmp" + out_path.suffix)
+                    try:
+                        burn_subtitles_video(
+                            out_path,
+                            tmp_out,
+                            overlays=prep["overlays"],
+                            fps=render_fps,
+                            duration=film_dur,
+                        )
+                        os.replace(tmp_out, out_path)
+                    except Exception:
+                        tmp_out.unlink(missing_ok=True)
+                        raise
+                else:
+                    ev.emit(
+                        "render.subtitles",
+                        f"字幕 {sub_meta['count']} 条：无有效可渲染条目（跳过叠加）",
+                        level="warn",
+                    )
+        timeline = _build_cut_timeline(
+            requested,
+            parts,
+            render_fps,
+            music_grid=snap_info.get("music_grid"),
+            music_offset=float(snap_info["music_offset"]),
+            compensate=compensate,
+        )
+        seams_out = timeline["seams_out"]
+        out_info = probe_video(out_path)
+        cuts_file = out_path.with_suffix(out_path.suffix + ".cuts.json")
+        cuts_payload = {
+            "schema_version": 3,
+            "seams_out": seams_out,
+            "seams_planned": timeline["seams_planned"],
+            "cuts": timeline["cuts"],
+            "cuts_fixed": timeline["cuts_fixed"],
+            "cut_stats": timeline["cut_stats"],
+            "parts": part_meta,
+            "snaps": snap_info["snaps"],
+            "beats_film": snap_info["film_beats"],
+            "music_offset": snap_info["music_offset"],
+            "fps_compensate": compensate,
+            "music_grid": _compact_music_grid(snap_info.get("music_grid")),
+            "frame_check": frame_check,
+            "frame_mismatches": sum(
+                1 for c in frame_check if c["status"] == "mismatch"
+            ),
+            "plan": plan,
+            "plan_path": str(plan_path.resolve()) if plan_path is not None else None,
+            "mattes": [
+                {
+                    "segment": i + 1,
+                    "matte_id": resolved_mattes[i]["result"]["matte_id"],
+                    "target": resolved_mattes[i]["target"],
+                    "targets": resolved_mattes[i]["targets"],
+                    "exclude": resolved_mattes[i]["spec"]["exclude"],
+                    "mask_path": resolved_mattes[i]["result"]["mask_path"],
+                    "source_range": resolved_mattes[i]["result"].get("source_range"),
+                }
+                for i in sorted(resolved_mattes)
+            ],
+            "subtitles": sub_meta,
+            "fps": render_fps,
+            "audio_normalize": audio_norm_info,
+            "duration": round(out_info.duration, 3),
+            "music": (
+                {
+                    "path": str(music),
+                    "replace": music_replace,
+                    "volume": music_volume,
+                    "fade_in": music_fade_in,
+                    "fade_out": music_fade_out,
+                    "start": music_start,
+                }
+                if music is not None
+                else None
+            ),
+        }
+        cuts_file.write_text(
+            json.dumps(cuts_payload, ensure_ascii=False), encoding="utf-8"
+        )
+        if timeline["cuts"]:
+            cs = timeline["cut_stats"]
+            ev.emit(
+                "render.cuts",
+                f"剪点校对：{cs['cuts']} 刀 · 请求→实剪最大偏差 {cs['max_abs_delta_ms']}ms"
+                f"（均值 {cs['mean_abs_delta_ms']}ms）· 帧补偿{'开' if compensate else '关'}"
+                + (
+                    f"（校正 {timeline['cuts_fixed']} 处）"
+                    if compensate
+                    else ""
+                )
+                + (
+                    f" · 拍点误差最大 {cs['max_abs_beat_err_ms']}ms"
+                    if cs["max_abs_beat_err_ms"] is not None
+                    else ""
+                ),
+                detail={
+                    "cut_stats": cs,
+                    "cuts_fixed": timeline["cuts_fixed"],
+                    "fps_compensate": compensate,
+                },
+            )
+        if progress is not None:
+            progress.finish(f"渲染完成：{out_path.name} · {out_info.duration:.1f}s")
+        ev.emit(
+            "render.done",
+            f"成片完成：{out_path}（时长 {out_info.duration:.1f}s）",
+            detail={
+                "out": str(out_path),
+                "duration": out_info.duration,
+                "cuts_fixed": timeline["cuts_fixed"],
+                "fps_compensate": compensate,
+            },
+        )
+        return out_path
+    finally:
+        conn.close()
+
+
+def _probe_has_audio(path: Path) -> bool:
+    _, ffprobe = require_ffmpeg()
+    proc = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-select_streams",
+            "a",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    return '"codec_type"' in proc.stdout
+
+
+def dry_run_plan(
+    ws: Workspace,
+    plan: dict[str, Any],
+    out_path: Path,
+    *,
+    transition_duration: float = 1.0,
+    out_fps: float | None = None,
+    fps_compensate: bool | None = None,
+    music: Path | None = None,
+    snap_beats: bool = False,
+    snap_motion: bool = False,
+    music_start: float = 0.0,
+    audio_normalize: bool = True,
+    plan_path: Path | None = None,
+    subtitle_files: list[Path] | None = None,
+    subtitle_cues: list[dict[str, Any]] | None = None,
+    subtitle_style: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """只预检、不渲染：核源片/越界/转场素材/配乐/字幕，并模拟吸附与夹取。
+
+    吸附/夹取直接复用 render_plan 的 _apply_snapping/_clamp_segments，
+    因此 snaps / seams_out / parts 与渲染后 cuts.json 同源（仅不编码）。
+    """
+    index = FrameIndex(ws)
+    segments = _segments_of(plan)
+    errors: list[str] = []
+    warnings: list[str] = []
+    subtitle_cfg: dict[str, Any] | None = None
+    try:
+        subtitle_cfg = load_subtitle_config(
+            plan,
+            plan_path=plan_path,
+            extra_files=subtitle_files,
+            extra_cues=subtitle_cues,
+            style_patch=subtitle_style,
+        )
+    except SubtitleError as e:
+        detail = e.message + (f"（{e.hint}）" if e.hint else "")
+        errors.append(f"字幕配置无效：{detail}")
+    default_video_id: str | None = None
+    if plan.get("video"):
+        try:
+            default_video_id = index.resolve_video(str(plan["video"]))
+        except KeyError as e:
+            errors.append(str(e))
+    rows: dict[str, dict[str, Any] | None] = {}
+
+    def _row_of(key: str) -> dict[str, Any] | None:
+        if key not in rows:
+            try:
+                rows[key] = index.get_video(index.resolve_video(key))
+            except KeyError:
+                rows[key] = None
+        return rows[key]
+
+    src_info_cache: dict[str, tuple[Path, VideoInfo, bool]] = {}
+
+    def _src_of(key: str) -> tuple[Path, VideoInfo, bool]:
+        if key not in src_info_cache:
+            row = _row_of(key)
+            if row is None:
+                raise KeyError(f"视频未入索引：{key}")
+            info = VideoInfo(
+                path=Path(str(row["path"])),
+                duration=float(row["duration"] or 0.0),
+                width=int(row["width"] or 0),
+                height=int(row["height"] or 0),
+                fps=float(row["fps"] or 0.0),
+            )
+            src_info_cache[key] = (info.path, info, False)
+        return src_info_cache[key]
+
+    keys: list[str | None] = []
+    planned = 0.0
+    primary_fps = 0.0
+    unresolved = False
+    for i, seg in enumerate(segments):
+        key = seg.video or default_video_id
+        keys.append(key)
+        if key is None:
+            errors.append(f"段 {i + 1} 未指定 video，计划也没有默认 video")
+            unresolved = True
+            continue
+        row = _row_of(key)
+        if row is None:
+            errors.append(f"段 {i + 1} 视频未入索引：{key}（先 cutlens prep/analyze）")
+            unresolved = True
+            continue
+        if i == 0:
+            primary_fps = float(row["fps"] or 0.0)
+        dur_total = float(row["duration"] or 0.0)
+        start, end = float(seg.start_t), float(seg.end_t)
+        planned += max(0.0, end - start)
+        if start < 0:
+            errors.append(f"段 {i + 1} start_t={start:g}s < 0")
+        if end <= start:
+            errors.append(f"段 {i + 1} end_t={end:g}s 必须大于 start_t={start:g}s")
+        if start >= dur_total:
+            errors.append(f"段 {i + 1} start_t={start:.2f}s 超出片长 {dur_total:.2f}s")
+
+    if out_fps is None:
+        fps = round(min(primary_fps, 30.0), 3) if primary_fps > 0 else 30.0
+    else:
+        fps = float(out_fps)
+    if fps <= 0:
+        errors.append("成片帧率必须大于 0")
+    compensate = (out_fps is None) if fps_compensate is None else bool(fps_compensate)
+
+    music_ok = music is not None and music.is_file()
+    if music is not None and not music_ok:
+        errors.append(f"BGM 文件不存在：{music}")
+
+    snap_info: dict[str, Any] = {
+        "snaps": [],
+        "film_beats": [],
+        "music_offset": 0.0,
+        "music_grid": None,
+    }
+    clamped_idx: set[int] = set()
+    if not unresolved:
+        snap_info = _apply_snapping(
+            ws,
+            index,
+            segments,
+            default_video_id=default_video_id,
+            src_of=_src_of,
+            ev=None,
+            snap_beats=snap_beats,
+            snap_motion=snap_motion,
+            music=music if music_ok else None,
+            music_start=music_start,
+            fps=fps,
+        )
+        for i, seg in enumerate(segments):
+            key = keys[i]
+            row_i = _row_of(key) if key is not None else None
+            if row_i is None:
+                continue
+            dur_total = float(row_i["duration"] or 0.0)
+            if seg.end_t > dur_total + 0.05:
+                warnings.append(
+                    f"段 {i + 1} end_t={seg.end_t:.2f}s 超出片长 {dur_total:.2f}s，"
+                    f"渲染时会截到 {dur_total:.2f}s"
+                )
+                clamped_idx.add(i)
+        _clamp_segments(
+            segments,
+            default_video_id=default_video_id,
+            src_of=_src_of,
+            ev=None,
+        )
+
+    seg_views: list[dict[str, Any]] = []
+    part_meta: list[dict[str, Any]] = []
+    bg_kinds: list[tuple[int, str]] = []
+    expected = 0.0
+    if not unresolved:
+        for i, seg in enumerate(segments):
+            row = _row_of(keys[i] or "")
+            if row is None:
+                continue
+            start, end = float(seg.start_t), float(seg.end_t)
+            eff = max(0.0, end - start)
+            view: dict[str, Any] = {
+                "index": i + 1,
+                "video_id": str(row["id"]),
+                "start_t": round(start, 3),
+                "end_t": round(end, 3),
+                "duration": round(eff, 3),
+                "reason": seg.reason,
+                "transition_after": seg.transition_after,
+                "clamped": i in clamped_idx,
+            }
+            expected += eff
+            part_meta.append({"type": "seg", "dur": eff})
+            if seg.transition_after:
+                asset = get_asset(ws, seg.transition_after)
+                if asset is None or not Path(str(asset.path)).is_file():
+                    warnings.append(
+                        f"段 {i + 1} 转场素材 {seg.transition_after} 不存在，渲染时会跳过"
+                    )
+                    view["transition_duration"] = 0.0
+                else:
+                    td = min(float(transition_duration), max(0.2, eff))
+                    view["transition_duration"] = round(td, 3)
+                    view["transition_asset"] = str(asset.name)
+                    expected += td
+                    part_meta.append({"type": "transition", "dur": td})
+            if seg.matte is not None:
+                vid = str(row["id"])
+                _src_path, src_info, _ = _src_of(str(keys[i]))
+                spec = seg.matte
+                mview: dict[str, Any] = {
+                    "target": spec["target"],
+                    "targets": spec["targets"],
+                    "exclude": spec["exclude"],
+                    "background": spec["background"],
+                    "feather": spec["feather"],
+                    "outline": spec["outline"],
+                    "ranges": spec["ranges"],
+                    "hide": spec["hide"],
+                }
+                try:
+                    bg_info = resolve_background(spec["background"])
+                except MatteError as e:
+                    errors.append(f"段 {i + 1} 的 matte 背景无效：{e.message}")
+                    mview["cached"] = False
+                    bg_info = None
+                if bg_info is not None:
+                    mview["background_kind"] = bg_info["kind"]
+                    bg_kinds.append((i, str(bg_info["kind"])))
+                mres = find_cached_matte(
+                    ws,
+                    video_id=vid,
+                    info=src_info,
+                    targets=spec["targets"],
+                    exclude=spec["exclude"],
+                    model=spec["model"],
+                    start_t=seg.start_t,
+                    end_t=seg.end_t,
+                )
+                if mres is None:
+                    cached = list_mattes(ws, video_id=vid)
+                    errors.append(
+                        _matte_missing_message(
+                            i + 1,
+                            vid,
+                            spec["target"],
+                            ws,
+                            cached,
+                            targets=spec["targets"],
+                            exclude=spec["exclude"],
+                        )
+                    )
+                    mview["cached"] = False
+                else:
+                    mview.update(
+                        {
+                            "cached": True,
+                            "matte_id": mres["matte_id"],
+                            "mask_path": mres["mask_path"],
+                            "source_range": mres.get("source_range"),
+                            "mask_offset": round(
+                                max(
+                                    0.0,
+                                    seg.start_t
+                                    - float(
+                                        (mres.get("source_range") or {}).get("start")
+                                        or 0.0
+                                    ),
+                                ),
+                                3,
+                            ),
+                        }
+                    )
+                view["matte"] = mview
+            seg_views.append(view)
+
+    fade_out = float(plan.get("fade_out", 0) or 0)
+    black_tail = float(plan.get("black_tail", 0.5 if fade_out > 0 else 0) or 0)
+    if not unresolved:
+        trans_problem = _transparent_plan_problem(
+            segments=segments,
+            backgrounds=bg_kinds,
+            out_path=out_path,
+            fade_out=fade_out,
+            black_tail=black_tail,
+            music=music,
+        )
+        if trans_problem:
+            errors.append(trans_problem)
+    if black_tail > 0 and not unresolved:
+        expected += black_tail
+        part_meta.append({"type": "black", "dur": black_tail})
+    requested_dry: list[tuple[str, float]] = [
+        (str(p["type"]), float(p["dur"])) for p in part_meta
+    ]
+    if not unresolved and fps > 0 and part_meta:
+        parts_dry = _build_parts(requested_dry, fps, compensate)
+        expected = sum(int(p["frames"]) for p in parts_dry) / fps
+        timeline_dry = _build_cut_timeline(
+            requested_dry,
+            parts_dry,
+            fps,
+            music_grid=snap_info.get("music_grid"),
+            music_offset=float(snap_info["music_offset"]),
+            compensate=compensate,
+        )
+    else:
+        parts_dry = part_meta
+        timeline_dry = {
+            "seams_out": [],
+            "seams_planned": [],
+            "cuts": [],
+            "cuts_fixed": 0,
+            "cut_stats": {
+                "cuts": 0,
+                "max_abs_delta_ms": 0.0,
+                "mean_abs_delta_ms": 0.0,
+                "max_abs_beat_err_ms": None,
+                "mean_abs_beat_err_ms": None,
+            },
+        }
+    part_meta = parts_dry
+    subtitle_report: dict[str, Any] | None = None
+    if subtitle_cfg is not None:
+        subtitle_report = {
+            "schema_version": 1,
+            "files": list(subtitle_cfg.get("files") or []),
+            "count": len(subtitle_cfg.get("cues") or []),
+            "rendered": 0,
+            "range": None,
+            "style": None,
+            "cues": [],
+            "warnings": [],
+        }
+        canvas_dry: tuple[int, int] | None = None
+        if not unresolved and keys:
+            row0 = _row_of(keys[0] or "")
+            if row0 is not None and int(row0["width"] or 0) > 0 and int(row0["height"] or 0) > 0:
+                cw0 = max(2, min(1280, int(row0["width"]))) // 2 * 2
+                ch0 = max(
+                    2,
+                    round(int(row0["height"]) * cw0 / max(1, int(row0["width"]))),
+                ) // 2 * 2
+                canvas_dry = (cw0, ch0)
+        if canvas_dry is not None and expected > 0 and fps > 0:
+            try:
+                sub_analysis = analyze_subtitles(
+                    subtitle_cfg, canvas=canvas_dry, duration=float(expected)
+                )
+                subtitle_report.update(sub_analysis)
+                for w in sub_analysis["warnings"]:
+                    warnings.append(f"字幕：{w['message']}")
+            except SubtitleError as e:
+                detail = e.message + (f"（{e.hint}）" if e.hint else "")
+                errors.append(f"字幕无效：{detail}")
+    notes = [
+        (
+            "dry-run 只预检与估算，不写出成片/片段文件；"
+            "吸附/帧数分配/剪点校正与渲染共用同一套逻辑，parts/seams/cuts 与渲染后 cuts.json 同源"
+        )
+    ]
+    if unresolved:
+        notes.append("存在未入索引/未指定视频的段，本次未模拟吸附与夹取")
+    cuts_path = Path(str(out_path) + ".cuts.json")
+    return {
+        "ok": not errors,
+        "dry_run": True,
+        "errors": errors,
+        "warnings": warnings,
+        "out": str(out_path.resolve()),
+        "planned_duration": round(planned, 3),
+        "expected_duration": round(expected, 3),
+        "fps": round(fps, 3),
+        "fps_compensate": compensate,
+        "fade_out": round(fade_out, 3),
+        "black_tail": round(black_tail, 3),
+        "music": str(music) if music is not None else None,
+        "music_offset": round(float(snap_info["music_offset"]), 3),
+        "music_grid": _compact_music_grid(snap_info.get("music_grid")),
+        "snap": {"beats": bool(snap_beats), "motion": bool(snap_motion)},
+        "audio_normalize": {
+            "enabled": bool(audio_normalize),
+            "seam_fade_ms": round(SEAM_FADE_SEC * 1000) if audio_normalize else 0,
+        },
+        "snaps": snap_info["snaps"],
+        "beats_film": snap_info["film_beats"],
+        "seams_out": timeline_dry["seams_out"],
+        "seams_planned": timeline_dry["seams_planned"],
+        "cuts": timeline_dry["cuts"],
+        "cuts_fixed": timeline_dry["cuts_fixed"],
+        "cut_stats": timeline_dry["cut_stats"],
+        "parts": part_meta,
+        "segments": seg_views,
+        "subtitles": subtitle_report,
+        "will_write": [str(out_path.resolve()), str(cuts_path.resolve())],
+        "notes": notes,
+    }
+
+
+_CUT_NAMES = {"start": "入点", "end": "出点", "seam_after": "接缝"}
+_REASON_NAMES = {
+    "music": "配乐节拍",
+    "snap": "源节拍/静止点",
+    "linkage": "首尾联动",
+}
+
+
+def format_dry_run(report: dict[str, Any]) -> str:
+    verdict = "可渲染" if report["ok"] else "不可渲染"
+    lines = [
+        "# render 预检（dry-run · 不写文件）",
+        (
+            f"结论：{verdict} · 预计成片 {report['expected_duration']:.2f}s"
+            f"（计划净时长 {report['planned_duration']:.2f}s）· 帧率 {report['fps']:g}"
+        ),
+        f"输出：{report['out']}",
+    ]
+    if "cuts" in report:
+        cs = report.get("cut_stats") or {}
+        line = (
+            f"剪点：{cs.get('cuts', 0)} 刀 · 请求→实剪最大偏差 "
+            f"{float(cs.get('max_abs_delta_ms') or 0.0):.1f}ms"
+            f"（均值 {float(cs.get('mean_abs_delta_ms') or 0.0):.1f}ms）"
+            f" · 帧补偿{'开' if report.get('fps_compensate') else '关'}"
+        )
+        if report.get("fps_compensate"):
+            line += f"（校正 {report.get('cuts_fixed', 0)} 处）"
+        if cs.get("max_abs_beat_err_ms") is not None:
+            line += f" · 配乐拍点误差最大 {float(cs['max_abs_beat_err_ms']):.1f}ms"
+        lines.append(line)
+    if report["errors"]:
+        lines.append("错误：")
+        lines.extend(f"  ✗ {e}" for e in report["errors"])
+    if report["warnings"]:
+        lines.append("警告：")
+        lines.extend(f"  ! {w}" for w in report["warnings"])
+    snap_cfg = report.get("snap", {})
+    snaps = report.get("snaps") or []
+    if snaps:
+        lines.append("吸附预演：")
+        for s in snaps:
+            cut_name = _CUT_NAMES.get(str(s.get("cut")), str(s.get("cut")))
+            ok = s.get("status") == "snapped"
+            status = "吸附成功" if ok else "越界放弃"
+            reason = _REASON_NAMES.get(str(s.get("reason")), str(s.get("reason") or ""))
+            if ok:
+                lines.append(
+                    f"  - 段 {s['seg']} {cut_name}：原剪点 {s['before']:.2f}s → "
+                    f"吸附后 {s['after']:.2f}s · 位移 {s['shift']:+.2f}s · "
+                    f"{status}（{reason}）"
+                )
+            else:
+                lines.append(
+                    f"  - 段 {s['seg']} {cut_name}：原剪点 {s['before']:.2f}s → "
+                    f"吸附后 {s['after']:.2f}s · 位移 {s['shift']:+.2f}s · "
+                    f"{status}（候选 {s['candidate']:.2f}s；{reason}）"
+                )
+    elif snap_cfg.get("beats") or snap_cfg.get("motion"):
+        lines.append("吸附预演：无剪口位移（未命中节拍/静止点）")
+    if report.get("beats_film"):
+        lines.append(
+            f"配乐节拍：{len(report['beats_film'])} 个"
+            f"（成片时间轴，偏移 {report.get('music_offset', 0):g}s）"
+        )
+    lines.append("分段：")
+    for s in report["segments"]:
+        tail = ""
+        if s.get("transition_after"):
+            td = float(s.get("transition_duration", 0.0))
+            tail = (
+                f" → 转场 {s['transition_after']}（{td:g}s）"
+                if td > 0
+                else f" → 转场 {s['transition_after']}（缺料，跳过）"
+            )
+        clamp = "（超长已截）" if s.get("clamped") else ""
+        m = s.get("matte")
+        if isinstance(m, dict):
+            mtarget = matte_target_label(m.get("targets"), m.get("target"))
+            if m.get("exclude"):
+                mtarget += " 排除" + "+".join(m.get("exclude") or [])
+            mstate = (
+                f"已缓存 {m.get('matte_id')}"
+                if m.get("cached")
+                else "缺缓存（先跑 cutlens matte）"
+            )
+            extras: list[str] = []
+            if m.get("background_kind") == "transparent":
+                extras.append("透明")
+            if float(m.get("feather") or 0) > 0:
+                extras.append(f"羽化 {float(m['feather']):g}px")
+            if m.get("outline"):
+                ol = m["outline"]
+                extras.append(f"描边 {float(ol['width']):g}px {ol.get('color')}")
+            if m.get("ranges"):
+                extras.append("仅 " + ",".join(f"{a:g}-{b:g}s" for a, b in m["ranges"]))
+            if m.get("hide"):
+                extras.append("隐藏 " + ",".join(f"{a:g}-{b:g}s" for a, b in m["hide"]))
+            if extras:
+                mstate += "（" + " · ".join(extras) + "）"
+            tail += f" → matte「{mtarget}」{mstate}"
+        lines.append(
+            f"  - 段 {s['index']} [{s['video_id']}] {s['start_t']:.2f}~{s['end_t']:.2f}s"
+            f"（{s['duration']:.2f}s）{clamp}{tail} {s['reason']}"
+        )
+    sub = report.get("subtitles")
+    if isinstance(sub, dict):
+        st = sub.get("style") or {}
+        sub_line = (
+            f"字幕：{sub.get('count', 0)} 条（可渲染 {sub.get('rendered', 0)} 条）"
+        )
+        rng = sub.get("range")
+        if isinstance(rng, dict) and "start" in rng and "end" in rng:
+            sub_line += f" · 时间 {rng['start']:.2f}–{rng['end']:.2f}s"
+        if isinstance(st, dict) and st:
+            sub_line += (
+                f" · 字体 {st.get('font')} · 字号 {st.get('size')}px"
+                f" · {st.get('position')}"
+            )
+        if sub.get("files"):
+            sub_line += " · 文件 " + "；".join(str(x) for x in sub["files"])
+        lines.append(sub_line)
+    if report.get("music"):
+        lines.append(f"配乐：{report['music']}")
+    audio_cfg = report.get("audio_normalize")
+    if isinstance(audio_cfg, dict):
+        if audio_cfg.get("enabled"):
+            lines.append("音频：默认温和均衡（跨段响度对齐 + 接缝 50ms 短淡；BGM 轨不压）")
+        else:
+            lines.append("音频：均衡已关闭（--no-audio-normalize）")
+    for note in report.get("notes", []):
+        lines.append(f"注：{note}")
+    return "\n".join(lines)

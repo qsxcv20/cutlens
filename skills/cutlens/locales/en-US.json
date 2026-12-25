@@ -1,0 +1,4 @@
+{
+  "displayName": "cutlens Editing Lens",
+  "brief": "An agent-friendly video-editing CLI: vectors and change curves skip duplicate frames, read only what matters, render the final cut (quality and speed kept, fewer tokens than feeding videos directly)"
+}

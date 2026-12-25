@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>cutlens · 给 AI Agent 当手的剪辑 CLI</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo">✂</span>
+      <div>
+        <h1>cutlens</h1>
+        <p>给 AI Agent 当手的剪辑 CLI · 每一步过程可见</p>
+      </div>
+    </div>
+    <div class="meta">
+      <span id="conn" class="dot off" title="事件流连接状态"></span>
+      <span id="video-meta">等待事件…</span>
+      <button id="open-review-btn" class="ghost" title="打开成片验收页（最近一次成片）">成片验收</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>过程流</h2>
+        <button id="pause-btn" class="ghost">暂停滚动</button>
+      </div>
+      <div id="stream" class="stream"></div>
+    </section>
+
+    <div class="side">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>素材库</h2>
+          <span id="asset-count" class="pill">0</span>
+        </div>
+        <div id="assets" class="assets"></div>
+      </section>
+    </div>
+  </main>
+
+  <div id="review-overlay" class="review-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="review-title">
+    <div class="review-shell">
+      <header class="review-head">
+        <div class="review-title-wrap">
+          <h2 id="review-title">成片验收</h2>
+          <div id="review-out-name" class="review-sub">加载中…</div>
+        </div>
+        <div class="review-recipe-bar">
+          <span class="review-recipe-label">质检配方</span>
+          <span id="review-recipe-badge" class="pill recipe-badge" title="当前评分所用配方（换配方只重评，不改片）">…</span>
+          <select id="review-recipe" aria-label="切换质检配方（只重评，不改片）" title="切换质检配方：只重评分与建议，不改成片"></select>
+          <button id="review-close-btn" class="ghost" title="关闭（Esc）">关闭</button>
+        </div>
+      </header>
+
+      <div id="review-error" class="review-error hidden"></div>
+
+      <div id="review-body" class="review-body">
+        <!-- 1. 成片播放器 -->
+        <section class="rv-card rv-player-card">
+          <div class="rv-player-wrap">
+            <video id="review-player" controls playsinline preload="metadata"></video>
+          </div>
+          <div id="review-verdict" class="rv-verdict"></div>
+        </section>
+
+        <!-- 2+3+4. 分段色块时间轴 / 节拍与剪口吸附层 / 质检标注层 -->
+        <section class="rv-card rv-timeline-card">
+          <div class="rv-card-head">
+            <h3>分段时间轴 · 节拍 · 剪口吸附</h3>
+            <span id="review-duration" class="pill">…</span>
+          </div>
+          <div id="review-timeline" class="rv-timeline" aria-label="分段时间轴与剪口吸附标注"></div>
+          <div id="review-tip" class="rv-tip hidden"></div>
+          <div class="rv-legend">
+            <span><i class="lg lg-seg"></i>段（同源同色）</span>
+            <span><i class="lg lg-trans"></i>转场</span>
+            <span><i class="lg lg-bgm"></i>BGM</span>
+            <span><i class="lg lg-beat"></i>拍点</span>
+            <span><i class="lg lg-snap"></i>吸附后剪口</span>
+            <span><i class="lg lg-before"></i>吸附前（灰虚线）</span>
+            <span><i class="lg lg-jump"></i>响度跳变</span>
+            <span><i class="lg lg-pace"></i>拖沓/过碎</span>
+            <span><i class="lg lg-abandon"></i>越界放弃</span>
+          </div>
+        </section>
+
+        <!-- 4. 质检标注（flow-check）+ 当前 recipe -->
+        <section class="rv-card">
+          <div class="rv-card-head">
+            <h3>流畅度质检</h3>
+            <span id="review-flow-recipe" class="pill">…</span>
+          </div>
+          <div id="review-flow" class="rv-flow"></div>
+        </section>
+
+        <!-- 5. 账单一行 -->
+        <div id="review-bill" class="rv-bill" title="来自 scorecard / bill 的本地估算"></div>
+
+        <!-- 6. 挪刀建议卡 -->
+        <section class="rv-card">
+          <div class="rv-card-head">
+            <h3>挪刀建议</h3>
+            <span class="pill">v1 只展示，不自动改片</span>
+          </div>
+          <div id="review-moves" class="rv-moves"></div>
+        </section>
+
+        <!-- 7. 下一步 -->
+        <section class="rv-card">
+          <div class="rv-card-head"><h3>下一步</h3></div>
+          <div id="review-next" class="rv-next"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

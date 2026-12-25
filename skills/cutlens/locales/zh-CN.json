@@ -1,0 +1,4 @@
+{
+  "displayName": "cutlens 剪辑透镜",
+  "brief": "给 AI Agent 当手的剪辑 CLI：向量/变化曲线先筛掉重复帧、只读该读的，出成片（质量/速度不降、token 低于直接喂视频）"
+}
