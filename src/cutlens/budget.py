@@ -16,6 +16,7 @@ from typing import Any
 
 from cutlens.index import FrameIndex
 from cutlens.notes import get_chapter_notes, get_notes
+from cutlens.reads import read_meter
 from cutlens.shots import build_shot_table
 from cutlens.workspace import Workspace
 
@@ -188,10 +189,23 @@ def workspace_bill(ws: Workspace) -> dict[str, Any]:
     from cutlens.matte import matte_usage
 
     matte = matte_usage(ws)
+    reads = read_meter(
+        ws,
+        available_sheets=sheets,
+        available_single_frames=vision_frames,
+    )
+    hints: list[str] = []
+    if not reads["measured"]:
+        hints.append(
+            f"读图计量：未记录 read.image（read-log 未记账，0 不代表真没读图）；"
+            f"记账：{reads['read_log_command']}（本地 0 token）"
+        )
     return {
         "estimate_scope": "content_only",
         "matte": matte,
         "measured": False,
+        "reads": reads,
+        "hints": hints,
         "videos": len(videos),
         "total_duration_sec": round(duration_sec, 2),
         "extracted_frames": total_frames,  # 本地指纹化，0 token
@@ -249,10 +263,31 @@ def _pct(x: float | None) -> str:
     return "—" if x is None else f"{x:.3f}×"
 
 
+def _read_lines(bill: dict[str, Any]) -> list[str]:
+    reads = bill.get("reads") or {}
+    if reads.get("measured"):
+        return [
+            (
+                f"读图：已记账 {int(reads.get('recorded') or 0)} 张"
+                f"（拼图 {reads.get('sheet_reads', 0)} / 单帧 {reads.get('frame_reads', 0)} / "
+                f"其他 {reads.get('other_reads', 0)}；去重 {reads.get('distinct_images', 0)}；"
+                "自报账·非实测，read-log）"
+            )
+        ]
+    cmd = reads.get("read_log_command") or (
+        "cutlens read-log <拼图/单帧路径...> -w <ws>"
+    )
+    return [
+        "读图：未记录（read-log 未记账，0 不代表真没读图；用 cutlens read-log 记账）",
+        f"  命令示例：{cmd}（本地 0 token；记账后 scorecard/bill 才显示真实读图数）",
+    ]
+
+
 def format_bill(bill: dict[str, Any]) -> str:
     lines = ["# 消耗账单（内容账估算 · 不是实测账单）"]
     if not bill["videos"]:
         lines.append("（空工作区：还没有视频；先 cutlens prep <视频...> -w <ws>）")
+        lines.extend(_read_lines(bill))
         return "\n".join(lines)
     lines.append(
         f"素材 {bill['videos']} 条 · 总长 {bill['total_duration_sec']:.1f}s · "
@@ -274,6 +309,7 @@ def format_bill(bill: dict[str, Any]) -> str:
         f"（拼图 {bill['sheets_cells']} 格 / {bill['sheets_pixels'] / 1e6:.2f}MP，"
         "折算=拼图像素/单帧像素×800，未标定）"
     )
+    lines.extend(_read_lines(bill))
     lines.append(
         f"场记文本 {bill['notes_chars']:,} 字 ≈ {bill['text_tokens_est']:,} 文本 token"
         f"（按 {TEXT_TOKEN_PER_CHAR:g}/字）"

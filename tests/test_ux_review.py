@@ -342,3 +342,37 @@ def test_review_frontend_has_all_seven_elements(tmp_path):
         ".rv-adopt",
     ):
         assert token in css, token
+
+
+def test_review_plain_plan_without_overlap_keeps_legacy_shape(tmp_path, long_tone):
+    ws = Workspace(tmp_path / "ws").ensure()
+    vid = analyze_video(ws, long_tone, fps=1.0, embedder_name="hash")
+    plan = {
+        "video": vid,
+        "segments": [
+            {"start_t": 0.0, "end_t": 1.0, "reason": "x"},
+            {"start_t": 1.0, "end_t": 2.0, "reason": "y"},
+        ],
+    }
+    pf = ws.root / "plan_plain.json"
+    pf.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    out = tmp_path / "plain.mp4"
+    render_plan(ws, plan, out, out_fps=10.0, plan_path=pf)
+    data = build_review(ws)
+    assert data["cuts"]["overlaps"] == [] and data["cuts"]["effects"] == []
+    assert data["overlaps"] == [] and data["effects"] == []
+    assert all(r["type"] == "seg" for r in data["timeline"])
+    for row in data["timeline"]:
+        assert "effects" not in row
+        assert "src_main_start_t" not in row and "src_main_end_t" not in row
+
+    # 没有 cuts.json 时按 plan 推导的 parts 与实渲一致
+    cuts_path = Path(str(out) + ".cuts.json")
+    backup = cuts_path.read_text(encoding="utf-8")
+    cuts_path.unlink()
+    try:
+        derived = build_review(ws)
+    finally:
+        cuts_path.write_text(backup, encoding="utf-8")
+    assert derived["cuts"]["parts"] == data["cuts"]["parts"]
+    assert derived["cuts"]["seams_out"] == data["cuts"]["seams_out"]

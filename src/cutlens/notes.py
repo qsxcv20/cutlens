@@ -190,6 +190,84 @@ def get_chapter_notes(ws: Workspace, video_id: str) -> list[ChapterNote]:
     ]
 
 
+def list_noted_videos(ws: Workspace) -> list[dict[str, Any]]:
+    """列出已有场记的视频及条数（按入库时间倒序）。"""
+    conn = ws.connect()
+    try:
+        rows = conn.execute(
+            "SELECT v.id AS video_id, v.name, v.duration,"
+            " (SELECT COUNT(*) FROM notes n WHERE n.video_id = v.id) AS shot_count,"
+            " (SELECT COUNT(*) FROM chapter_notes c WHERE c.video_id = v.id) AS chapter_count"
+            " FROM videos v ORDER BY v.created_at DESC, v.id"
+        ).fetchall()
+    finally:
+        conn.close()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        shot_count = int(r["shot_count"] or 0)
+        chapter_count = int(r["chapter_count"] or 0)
+        if shot_count + chapter_count == 0:
+            continue
+        out.append(
+            {
+                "video_id": str(r["video_id"]),
+                "name": str(r["name"]),
+                "duration": float(r["duration"]),
+                "shot_count": shot_count,
+                "chapter_count": chapter_count,
+                "count": shot_count + chapter_count,
+            }
+        )
+    return out
+
+
+def notes_payload(ws: Workspace, video_id: str) -> dict[str, Any]:
+    """一个视频的全部场记（镜头级 + 章级），供 notes show/list --json 复用。"""
+    conn = ws.connect()
+    try:
+        row = conn.execute(
+            "SELECT name, duration FROM videos WHERE id = ?", (video_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    shots = [n.to_dict() for n in get_notes(ws, video_id)]
+    chapters = [c.to_dict() for c in get_chapter_notes(ws, video_id)]
+    return {
+        "video_id": video_id,
+        "name": str(row["name"]) if row else "",
+        "duration": float(row["duration"]) if row else 0.0,
+        "count": len(shots) + len(chapters),
+        "shot_count": len(shots),
+        "chapter_count": len(chapters),
+        "shots": shots,
+        "chapters": chapters,
+    }
+
+
+def format_notes_text(payload: dict[str, Any]) -> str:
+    """把 notes_payload 排成紧凑可读文本（一镜一行 / 一章一行）。"""
+    lines = [
+        (
+            f"场记：{payload.get('name') or payload['video_id']}（{payload['video_id']}）· "
+            f"镜头 {payload['shot_count']} 条 · 章级 {payload['chapter_count']} 条"
+        )
+    ]
+    for n in payload["shots"]:
+        audio = f" ｜语音：{n['audio']}" if n.get("audio") else ""
+        lines.append(
+            f"  #{n['shot']}  [{float(n['start_t']):.2f}–{float(n['end_t']):.2f}s]  "
+            f"{n['text']}{audio}"
+        )
+    for c in payload["chapters"]:
+        lines.append(
+            f"  [章 {c['chapter']}]  [{float(c['start_t']):.2f}–{float(c['end_t']):.2f}s]  "
+            f"{c['text']}"
+        )
+    if payload["count"] == 0:
+        lines.append("  （该视频暂无场记：先写场记 JSON 再 notes import）")
+    return "\n".join(lines)
+
+
 def clear_notes(ws: Workspace, video_id: str) -> int:
     conn = ws.connect()
     try:

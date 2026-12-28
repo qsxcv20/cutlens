@@ -1,7 +1,8 @@
 """成片验收：把 cuts.json / flow-check / 账单 / 挪刀建议组装成验收页数据（只读）。
 
 所有字段都来自已有数据源，不额外解码视频、不调模型：
-- cuts.json v2：parts（分段/转场/黑屏）、seams_out、snaps（吸附前后）、beats_film、music；
+- cuts.json v3：parts（分段/重叠转场/转场/黑屏）、overlaps、effects、seams_out、snaps（吸附前后）、beats_film、music；
+  缺少 cuts.json 时按 plan 与 render 同源规则推导 parts（含重叠/转场/黑尾，effects 不改时长）；
 - flow-check：A1 响度跳变、A2 拖沓/过碎、S1 接缝不顺（附带成片时间轴坐标）；
 - budget / scorecard：读图帧数与 token 估算；
 - energy.sensitivity：每刀挪 ±0.1s 的顺滑度变化（v1 只展示）。
@@ -10,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import zlib
 from pathlib import Path
@@ -167,41 +169,232 @@ def _resolve_plan(
     return plan, plan_path
 
 
-def _derive_parts(ws: Workspace, plan: dict[str, Any] | None) -> list[dict[str, Any]]:
-    if not plan:
-        return []
-    segs = plan.get("segments") or []
-    out: list[dict[str, Any]] = []
-    for s in segs:
-        if not isinstance(s, dict):
-            continue
-        try:
-            dur = max(0.0, float(s["end_t"]) - float(s["start_t"]))
-        except (KeyError, TypeError, ValueError):
-            dur = 0.0
-        out.append({"type": "seg", "dur": dur})
-        trans = s.get("transition_after")
-        if trans:
-            asset = get_asset(ws, str(trans))
-            if asset is not None and Path(asset.path).is_file():
-                out.append({"type": "transition", "dur": min(1.0, max(0.2, dur))})
+def _plan_black_tail(plan: dict[str, Any]) -> float:
     fade_out = float(plan.get("fade_out", 0) or 0)
-    black_tail = float(plan.get("black_tail", 0.5 if fade_out > 0 else 0) or 0)
+    return float(plan.get("black_tail", 0.5 if fade_out > 0 else 0) or 0)
+
+
+def _overlap_seconds(raw: Any) -> float:
+    if not isinstance(raw, dict):
+        return 0.0
+    value = raw.get("overlap", raw.get("duration"))
+    try:
+        sec = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return sec if math.isfinite(sec) and sec > 0 else 0.0
+
+
+def _effect_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, str):
+        return {"type": raw or "dissolve", "params": {}}
+    if isinstance(raw, dict):
+        eff_type = raw.get("type")
+        params = raw.get("params")
+        if isinstance(params, dict):
+            return {"type": str(eff_type or "dissolve"), "params": dict(params)}
+        if eff_type is not None:
+            return {
+                "type": str(eff_type),
+                "params": {k: v for k, v in raw.items() if k != "type"},
+            }
+        nested = raw.get("effect")
+        if nested is not None:
+            return _effect_dict(nested)
+    return {"type": "dissolve", "params": {}}
+
+
+def _as_int(raw: Any, default: int = 0) -> int:
+    if isinstance(raw, bool):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(raw: Any, default: float = 0.0) -> float:
+    if isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if math.isfinite(val) else default
+
+
+def _primary_source_fps(
+    ws: Workspace, plan: dict[str, Any], segments: list[Any]
+) -> float | None:
+    keys: list[str] = []
+    if segments:
+        first = getattr(segments[0], "video", None)
+        if first:
+            keys.append(str(first))
+    if plan.get("video"):
+        keys.append(str(plan["video"]))
+    index = FrameIndex(ws)
+    for key in keys:
+        try:
+            row = index.get_video(index.resolve_video(key))
+        except (KeyError, ValueError, OSError):
+            row = None
+        if row and float(row.get("fps") or 0) > 0:
+            return round(min(float(row["fps"]), 30.0), 3)
+    return None
+
+
+def _derive_parts_manual(
+    ws: Workspace, plan: dict[str, Any]
+) -> list[dict[str, Any]]:
+    raw_segs = plan.get("segments") or []
+    segs = [s for s in raw_segs if isinstance(s, dict)]
+    out: list[dict[str, Any]] = []
+    n = len(segs)
+    for i, s in enumerate(segs):
+        try:
+            length = max(0.0, float(s["end_t"]) - float(s["start_t"]))
+        except (KeyError, TypeError, ValueError):
+            length = 0.0
+        prev_raw = segs[i - 1].get("transition_after") if i > 0 else None
+        prev_ov = _overlap_seconds(prev_raw) if isinstance(prev_raw, dict) else 0.0
+        raw_trans = s.get("transition_after")
+        next_ov = (
+            _overlap_seconds(raw_trans)
+            if isinstance(raw_trans, dict) and i < n - 1
+            else 0.0
+        )
+        out.append({"type": "seg", "dur": max(0.0, length - prev_ov - next_ov)})
+        if isinstance(raw_trans, dict):
+            if i < n - 1 and next_ov > 0:
+                out.append({"type": "overlap", "dur": next_ov})
+        elif isinstance(raw_trans, str) and raw_trans:
+            asset = get_asset(ws, raw_trans)
+            if asset is not None and Path(asset.path).is_file():
+                out.append({"type": "transition", "dur": min(1.0, max(0.2, length))})
+    black_tail = _plan_black_tail(plan)
     if black_tail > 0:
         out.append({"type": "black", "dur": black_tail})
     return out
 
 
+def _derive_parts(
+    ws: Workspace,
+    plan: dict[str, Any] | None,
+    plan_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    if not plan:
+        return []
+    raw_segs = plan.get("segments")
+    if not isinstance(raw_segs, list) or not raw_segs:
+        return []
+    # 优先复用 render 的同一套编排（overlap 顺序、旧转场素材、黑尾、帧补偿）。
+    try:
+        from cutlens.render import PlanError, _plan_film_jobs, _segments_of
+
+        segments = _segments_of(plan)
+        fps = _primary_source_fps(ws, plan, segments)
+        if fps and fps > 0:
+            default_video_id: str | None = None
+            if plan.get("video"):
+                try:
+                    default_video_id = FrameIndex(ws).resolve_video(
+                        str(plan["video"])
+                    )
+                except (KeyError, ValueError, OSError):
+                    default_video_id = None
+            film = _plan_film_jobs(
+                segments,
+                ws=ws,
+                default_video_id=default_video_id,
+                transition_duration=1.0,
+                black_tail=_plan_black_tail(plan),
+                fps=fps,
+                compensate=True,
+                plan_dir=plan_path.parent if plan_path is not None else None,
+            )
+            return [
+                {"type": str(p["type"]), "dur": float(p["dur"])}
+                for p in film["parts"]
+            ]
+    except (PlanError, KeyError, TypeError, ValueError, OSError):
+        pass
+    return _derive_parts_manual(ws, plan)
+
+
+def _plan_seg_effects(
+    ps: dict[str, Any] | None,
+    seg_no: int,
+    out_start: float,
+    out_end: float,
+) -> list[dict[str, Any]]:
+    if not isinstance(ps, dict):
+        return []
+    raw_fx = ps.get("effects")
+    if not isinstance(raw_fx, list):
+        return []
+    dur = max(0.0, out_end - out_start)
+    out: list[dict[str, Any]] = []
+    for j, item in enumerate(raw_fx, start=1):
+        if not isinstance(item, dict):
+            continue
+        effect_src = item.get("effect") if isinstance(item.get("effect"), dict) else item
+        start_f = _as_float(item.get("start_t"), 0.0)
+        end_raw = item.get("end_t")
+        end_f = dur if end_raw is None else _as_float(end_raw, dur)
+        out.append(
+            {
+                "segment": seg_no,
+                "index": j,
+                "effect": _effect_dict(effect_src),
+                "start_t": round(start_f, 3),
+                "end_t": round(end_f, 3),
+                "out_start_t": round(out_start + start_f, 3),
+                "out_end_t": round(out_start + end_f, 3),
+            }
+        )
+    return out
+
+
+def _overlaps_from_timeline(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if row.get("type") != "overlap":
+            continue
+        item: dict[str, Any] = {
+            "index": len(out) + 1,
+            "after_segment": row.get("after_seg"),
+            "before_segment": row.get("before_seg"),
+            "overlap": row.get("overlap"),
+            "duration": row.get("dur"),
+            "start_t": row.get("out_start"),
+            "end_t": row.get("out_end"),
+            "effect": row.get("effect"),
+        }
+        for key in ("start_frame", "end_frame", "a_src_start", "b_src_start"):
+            if row.get(key) is not None:
+                item[key] = row[key]
+        out.append(item)
+    return out
+
+
 def _build_timeline(
-    ws: Workspace, parts: list[dict[str, Any]], plan: dict[str, Any] | None
+    ws: Workspace,
+    parts: list[dict[str, Any]],
+    plan: dict[str, Any] | None,
+    overlaps: list[dict[str, Any]] | None = None,
+    effects: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[float, float]]]:
     plan_segs = (plan or {}).get("segments") or []
     default_key = str(plan["video"]) if plan and plan.get("video") else None
+    ov_list = [o for o in (overlaps or []) if isinstance(o, dict)]
+    fx_list = [e for e in (effects or []) if isinstance(e, dict)]
     index = FrameIndex(ws)
     rows: list[dict[str, Any]] = []
     seg_spans: list[tuple[float, float]] = []
     acc = 0.0
     seg_seq = 0
+    ov_seq = 0
     for pidx, part in enumerate(parts):
         typ = str(part.get("type", "seg"))
         dur = max(0.0, float(part.get("dur") or 0.0))
@@ -253,8 +446,83 @@ def _build_timeline(
                     "reason": str(ps.get("reason", "")) if ps else "",
                 }
             )
+            seg_fx = [
+                dict(e) for e in fx_list if _as_int(e.get("segment")) == seg_no
+            ]
+            if not seg_fx and ps:
+                seg_fx = _plan_seg_effects(ps, seg_no, out_start, out_end)
+            if seg_fx:
+                row["effects"] = seg_fx
+            if ov_list:
+                main_start, main_end = src_start, src_end
+                for meta in ov_list:
+                    if (
+                        _as_int(meta.get("before_segment")) == seg_no
+                        and meta.get("b_src_start") is not None
+                    ):
+                        head_raw = meta.get("duration")
+                        if head_raw is None:
+                            head_raw = meta.get("overlap", 0.0)
+                        main_start = round(
+                            _as_float(meta["b_src_start"]) + _as_float(head_raw), 3
+                        )
+                    if (
+                        _as_int(meta.get("after_segment")) == seg_no
+                        and meta.get("a_src_start") is not None
+                    ):
+                        main_end = round(_as_float(meta["a_src_start"]), 3)
+                if main_start is not None:
+                    row["src_main_start_t"] = main_start
+                if main_end is not None:
+                    row["src_main_end_t"] = main_end
             seg_spans.append((round(out_start, 3), round(out_end, 3)))
             seg_seq += 1
+        elif typ == "overlap":
+            meta = ov_list[ov_seq] if ov_seq < len(ov_list) else None
+            ov_seq += 1
+            after_seg = seg_seq
+            before_seg = seg_seq + 1
+            overlap_sec = dur
+            effect: dict[str, Any] = {"type": "dissolve", "params": {}}
+            if meta is not None:
+                after_seg = _as_int(meta.get("after_segment"), after_seg)
+                before_seg = _as_int(meta.get("before_segment"), before_seg)
+                if meta.get("overlap") is not None:
+                    overlap_sec = _as_float(meta.get("overlap"), overlap_sec)
+                if meta.get("effect") is not None:
+                    effect = _effect_dict(meta.get("effect"))
+            elif 1 <= after_seg <= len(plan_segs):
+                ps_prev = plan_segs[after_seg - 1]
+                raw_trans = (
+                    ps_prev.get("transition_after")
+                    if isinstance(ps_prev, dict)
+                    else None
+                )
+                if isinstance(raw_trans, dict):
+                    ov = _overlap_seconds(raw_trans)
+                    if ov > 0:
+                        overlap_sec = ov
+                    effect = _effect_dict(raw_trans.get("effect"))
+            row.update(
+                {
+                    "label": "重叠转场",
+                    "after_seg": after_seg,
+                    "before_seg": before_seg,
+                    "overlap": round(overlap_sec, 3),
+                    "effect": effect,
+                    "effect_type": str(effect.get("type", "")),
+                }
+            )
+            if meta is not None:
+                for key in (
+                    "index",
+                    "start_frame",
+                    "end_frame",
+                    "a_src_start",
+                    "b_src_start",
+                ):
+                    if meta.get(key) is not None:
+                        row[key] = meta[key]
         elif typ == "transition":
             asset_id = ""
             asset_name = "转场"
@@ -349,8 +617,25 @@ def _flow_with_timeline(
     report: dict[str, Any],
     plan: dict[str, Any] | None,
     seg_spans: list[tuple[float, float]],
+    cuts: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
     plan_segs = (plan or {}).get("segments") or []
+    cut_rows = [c for c in (cuts or []) if isinstance(c, dict)]
+
+    def _seg_at_out_t(t: float) -> int | None:
+        best: int | None = None
+        best_d = 0.06
+        for c in cut_rows:
+            try:
+                at = float(c["actual_t"])
+                seg_no = int(c["segment"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            d = abs(at - t)
+            if d <= best_d:
+                best, best_d = seg_no, d
+        return best
+
     out: list[dict[str, Any]] = []
     for raw in report.get("findings", []):
         if not isinstance(raw, dict):
@@ -375,12 +660,17 @@ def _flow_with_timeline(
                 f["out_t"] = round(float(f["out_t"]), 3)
         elif kind == "jump":
             f["out_t"] = round(float(f.get("out_t", f.get("t", 0.0)) or 0.0), 3)
+            if f.get("seg") is None:
+                seg_no = _seg_at_out_t(float(f["out_t"]))
+                if seg_no is not None:
+                    f["seg"] = seg_no
             m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*dB", str(f.get("message", "")))
             if m:
                 f["db"] = float(m.group(1))
         elif kind == "splice":
             t = float(f.get("t", 0.0) or 0.0)
             out_t = t
+            matched = False
             for i, seg in enumerate(plan_segs):
                 if not isinstance(seg, dict):
                     continue
@@ -392,7 +682,14 @@ def _flow_with_timeline(
                     if i < len(seg_spans):
                         out_t = seg_spans[i][1]
                     f["seg"] = i + 1
+                    matched = True
                     break
+            if not matched:
+                seg_no = _seg_at_out_t(t)
+                if seg_no is not None:
+                    f["seg"] = seg_no
+                    if 1 <= seg_no <= len(seg_spans):
+                        out_t = seg_spans[seg_no - 1][1]
             f["out_t"] = round(out_t, 3)
         else:
             f["out_t"] = round(float(f.get("out_t", f.get("t", 0.0)) or 0.0), 3)
@@ -529,9 +826,21 @@ def build_review(
                 cuts_raw = loaded
         except (OSError, ValueError):
             cuts_raw = {}
+    raw_overlaps = cuts_raw.get("overlaps")
+    overlaps = (
+        [dict(o) for o in raw_overlaps if isinstance(o, dict)]
+        if isinstance(raw_overlaps, list)
+        else []
+    )
+    raw_effects = cuts_raw.get("effects")
+    effects = (
+        [dict(e) for e in raw_effects if isinstance(e, dict)]
+        if isinstance(raw_effects, list)
+        else []
+    )
     if not cuts_raw.get("parts"):
-        plan_for_parts, _ = _resolve_plan(ws, cuts_raw, 0)
-        parts_raw = _derive_parts(ws, plan_for_parts)
+        plan_for_parts, plan_for_parts_path = _resolve_plan(ws, cuts_raw, 0)
+        parts_raw = _derive_parts(ws, plan_for_parts, plan_for_parts_path)
     else:
         parts_raw = [
             {"type": str(p.get("type", "seg")), "dur": float(p.get("dur") or 0.0)}
@@ -541,8 +850,20 @@ def build_review(
     seg_count = sum(1 for p in parts_raw if p.get("type") == "seg")
     plan, plan_path = _resolve_plan(ws, cuts_raw, seg_count)
     if not parts_raw:
-        parts_raw = _derive_parts(ws, plan)
-    timeline, seg_spans = _build_timeline(ws, parts_raw, plan)
+        parts_raw = _derive_parts(ws, plan, plan_path)
+    timeline, seg_spans = _build_timeline(
+        ws, parts_raw, plan, overlaps, effects
+    )
+    if not overlaps:
+        overlaps = _overlaps_from_timeline(timeline)
+    if not effects:
+        effects = [
+            dict(fx)
+            for row in timeline
+            if row.get("type") == "seg"
+            for fx in (row.get("effects") or [])
+            if isinstance(fx, dict)
+        ]
 
     seams_out = cuts_raw.get("seams_out")
     if not isinstance(seams_out, list):
@@ -625,7 +946,9 @@ def build_review(
                 "verdict": f"质检失败：{e}",
                 "findings": [],
             }
-    findings = _flow_with_timeline(flow_rep, plan, seg_spans)
+    findings = _flow_with_timeline(
+        flow_rep, plan, seg_spans, cuts_raw.get("cuts")
+    )
     moves, moves_error = _moves(ws, plan, recipe, seg_spans)
 
     available: list[dict[str, Any]] = []
@@ -686,6 +1009,8 @@ def build_review(
             "schema_version": int(cuts_raw.get("schema_version") or 1),
             "parts": parts_raw,
             "seams_out": seams_out,
+            "overlaps": overlaps,
+            "effects": effects,
             "snaps": snaps,
             "beats_film": beats_film,
             "music_offset": round(music_offset, 3),
@@ -695,6 +1020,8 @@ def build_review(
             "audio_normalize": cuts_raw.get("audio_normalize"),
         },
         "timeline": timeline,
+        "overlaps": overlaps,
+        "effects": effects,
         "seg_spans": [list(span) for span in seg_spans],
         "snaps": snaps,
         "beats_film": beats_film,

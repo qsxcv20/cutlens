@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from cutlens.video import VideoInfo, probe_video, require_ffmpeg
 from cutlens.workspace import Workspace, make_video_id
@@ -57,6 +57,20 @@ MAX_OUTLINE_PX = 100.0
 RANGE_COVER_TOL = 0.02
 VIDEO_BG_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".flv", ".ts", ".mts"}
 IMAGE_BG_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+IMAGE_INPUT_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+UNSUPPORTED_IMAGE_SUFFIXES = {
+    ".gif",
+    ".tif",
+    ".tiff",
+    ".heic",
+    ".heif",
+    ".avif",
+    ".svg",
+    ".ico",
+    ".jfif",
+    ".tga",
+    ".pcx",
+}
 
 PROGRESS_LINE_MIN_INTERVAL = 0.15
 
@@ -632,6 +646,21 @@ def matte_geometry(info: VideoInfo) -> tuple[int, int, float]:
     return cw, ch, fps
 
 
+def image_matte_geometry(width: int, height: int) -> tuple[int, int]:
+    """图片抠像内部工作尺寸：长边 ≤1280 保持原尺寸；更大时等比缩小（输出仍按原图尺寸）。"""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    if max(w, h) <= DEFAULT_MAX_SIDE:
+        return w, h
+    if w >= h:
+        cw = DEFAULT_MAX_SIDE
+        ch = max(2, round(h * cw / w))
+    else:
+        ch = DEFAULT_MAX_SIDE
+        cw = max(2, round(w * ch / h))
+    return cw, ch
+
+
 def matte_dirs(ws: Workspace) -> Path:
     return ws.root / "mattes"
 
@@ -746,6 +775,101 @@ def resolve_source(ws: Workspace, ref: str) -> SourceRef:
             hint="检查素材是否被移动/删除；重新 prep/analyze",
         )
     return SourceRef(video_id, source.resolve(), probe_video(source), registered)
+
+
+def is_image_ref(ref: str) -> bool:
+    """判断输入是否按图片处理（支持直接抠像的图片后缀，或可识别但暂不支持的图片后缀）。"""
+    sfx = Path(ref).suffix.lower()
+    return sfx in IMAGE_INPUT_SUFFIXES or sfx in UNSUPPORTED_IMAGE_SUFFIXES
+
+
+@dataclass(frozen=True)
+class ImageSourceRef:
+    image_id: str
+    path: Path
+    width: int
+    height: int
+
+
+def _load_image_rgb(source: Path, ref_label: str) -> Image.Image:
+    try:
+        with Image.open(source) as im:
+            im.load()
+            rgb = ImageOps.exif_transpose(im).convert("RGB")
+    except Exception as e:
+        raise MatteError(
+            "IMAGE_DECODE_FAILED",
+            f"图片无法读取（文件损坏或不是有效图片）：{ref_label}（{str(e)[:120]}）",
+            hint="确认图片完整；支持 jpg/jpeg/png/webp/bmp",
+        ) from e
+    if rgb.size[0] < 1 or rgb.size[1] < 1:
+        raise MatteError(
+            "IMAGE_DECODE_FAILED",
+            f"图片尺寸无效：{ref_label}（{rgb.size[0]}x{rgb.size[1]}）",
+            hint="确认图片内容完整；支持 jpg/jpeg/png/webp/bmp",
+        )
+    return rgb
+
+
+def resolve_image_source(ref: str) -> tuple[ImageSourceRef, Image.Image]:
+    """图片输入：校验格式/存在/可解码，返回源信息 + 摆正的 RGB 图（不读视频索引、不 prep）。"""
+    p = Path(ref)
+    sfx = p.suffix.lower()
+    if sfx not in IMAGE_INPUT_SUFFIXES:
+        raise MatteError(
+            "IMAGE_FORMAT_UNSUPPORTED",
+            f"不支持的图片格式：{sfx or '(无后缀)'}（支持 jpg/jpeg/png/webp/bmp）",
+            hint="把图片另存为 .png 或 .jpg 后重试（gif/tiff/heic 等格式暂不支持直接抠像）",
+        )
+    if not p.is_file():
+        raise MatteError(
+            "SOURCE_NOT_FOUND",
+            f"图片文件不存在：{ref}",
+            hint="检查图片路径是否正确；支持 jpg/jpeg/png/webp/bmp；视频仍可传视频路径或 video_id",
+        )
+    source = p.resolve()
+    rgb = _load_image_rgb(source, ref)
+    w, h = rgb.size
+    return ImageSourceRef(make_video_id(source), source, w, h), rgb
+
+
+def build_image_matte_id(
+    *,
+    image_id: str,
+    source: Path,
+    width: int,
+    height: int,
+    target: str | None = None,
+    targets: list[str] | None = None,
+    exclude: list[str] | None = None,
+    model: str = "auto",
+) -> str:
+    """图片抠像缓存 key：源文件指纹 + 目标/排除规格 + 模型签名 + 原图尺寸。"""
+    st = source.stat()
+    tlist = _targets_from_args(target, targets)
+    elist = _clean_target_entries(exclude, "exclude")
+    spec = MODELS["isnet"]
+    model_sig = spec.name + ":" + spec.files["model"].sha256
+    if tlist or elist:
+        cs = MODELS["clipseg"]
+        model_sig += "+" + cs.name + ":" + cs.files["model"].sha256
+    if not elist and len(tlist) <= 1:
+        spec_sig = normalize_target_key(tlist[0] if tlist else None)
+    else:
+        spec_sig = "targets:" + ",".join(
+            sorted({_norm_key(t) for t in tlist})
+        ) + "|exclude:" + ",".join(sorted({_norm_key(t) for t in elist}))
+    parts = [
+        f"v{CACHE_VERSION}",
+        "image",
+        image_id,
+        f"{st.st_size}:{st.st_mtime_ns}",
+        spec_sig,
+        model_sig,
+        f"{width}x{height}",
+    ]
+    payload = "|".join(parts)
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
 # ---------------------------------------------------------------------------
@@ -1206,6 +1330,123 @@ def resolve_matte(
     if not alpha.is_file() or not preview.is_file():
         return None
     return _result_from_manifest(ws, mdir, manifest, cached=True)
+
+
+# ---------------------------------------------------------------------------
+# 图片抠像缓存（ws/mattes/<id>/{alpha.png,cutout.png,preview.jpg,manifest.json}）
+# ---------------------------------------------------------------------------
+
+
+def _image_result_from_manifest(
+    ws: Workspace,
+    matte_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    cached: bool,
+    image_out_path: str | Path,
+) -> dict[str, Any]:
+    alpha = matte_dir / str(manifest.get("alpha_file") or "alpha.png")
+    preview = matte_dir / str(manifest.get("preview_file") or "preview.jpg")
+    out = dict(manifest)
+    for key in ("alpha_file", "preview_file", "cutout_file", "cutout_effects"):
+        out.pop(key, None)
+    gen_elapsed = manifest.get("elapsed_s")
+    out.update(
+        {
+            "ok": True,
+            "cached": cached,
+            "source_kind": "image",
+            "elapsed_s": 0.0 if cached else float(gen_elapsed or 0.0),
+            "generation_elapsed_s": gen_elapsed,
+            "needs_review": (
+                bool(manifest.get("needs_review"))
+                if "needs_review" in manifest
+                else bool(manifest.get("warnings"))
+            ),
+            "targets": _manifest_targets(manifest),
+            "exclude": _manifest_exclude(manifest),
+            "match_count": int(manifest.get("match_count") or 0),
+            "matte_dir": str(matte_dir.resolve()),
+            "mask_path": str(alpha.resolve()),
+            "image_out": str(Path(image_out_path).resolve()),
+            "preview_path": str(preview.resolve()),
+            "manifest_path": str((matte_dir / "manifest.json").resolve()),
+        }
+    )
+    return out
+
+
+def _load_image_cache(
+    ws: Workspace,
+    *,
+    image_id: str,
+    source: Path,
+    width: int,
+    height: int,
+    tlist: list[str],
+    elist: list[str],
+    model: str,
+) -> tuple[str, Path, dict[str, Any]] | None:
+    mid = build_image_matte_id(
+        image_id=image_id,
+        source=source,
+        width=width,
+        height=height,
+        targets=tlist,
+        exclude=elist,
+        model=model,
+    )
+    mdir = matte_dirs(ws) / mid
+    manifest = _load_manifest(mdir)
+    if manifest is None:
+        return None
+    if (
+        manifest.get("cache_version") != CACHE_VERSION
+        or manifest.get("matte_id") != mid
+        or manifest.get("source_kind") != "image"
+        or not _spec_matches_manifest(manifest, tlist, elist)
+    ):
+        return None
+    alpha = mdir / str(manifest.get("alpha_file") or "alpha.png")
+    if not alpha.is_file():
+        return None
+    return mid, mdir, manifest
+
+
+def resolve_image_matte(
+    ws: Workspace,
+    *,
+    source: Path,
+    width: int,
+    height: int,
+    target: str | None = None,
+    targets: list[str] | None = None,
+    exclude: list[str] | None = None,
+    model: str = "auto",
+) -> dict[str, Any] | None:
+    """按确定性 image matte_id 查缓存；不触发下载/推理。校验清单与文件。"""
+    tlist = _targets_from_args(target, targets)
+    elist = _clean_target_entries(exclude, "exclude")
+    hit = _load_image_cache(
+        ws,
+        image_id=make_video_id(source),
+        source=source,
+        width=width,
+        height=height,
+        tlist=tlist,
+        elist=elist,
+        model=model,
+    )
+    if hit is None:
+        return None
+    _mid, mdir, manifest = hit
+    cutout = mdir / str(manifest.get("cutout_file") or "cutout.png")
+    preview = mdir / str(manifest.get("preview_file") or "preview.jpg")
+    if not cutout.is_file() or not preview.is_file():
+        return None
+    return _image_result_from_manifest(
+        ws, mdir, manifest, cached=True, image_out_path=cutout
+    )
 
 
 def find_cached_matte(
@@ -2045,6 +2286,604 @@ def ensure_preview_video(
     return manifest
 
 
+# ---------------------------------------------------------------------------
+# 单张图片抠像：CLIPSeg 定位 + ISNet 精修 → RGBA PNG（原图 RGB + alpha 蒙版）
+# ---------------------------------------------------------------------------
+
+
+def _image_validate_effects(
+    feather: Any, outline: Any
+) -> tuple[float, dict[str, Any] | None]:
+    if isinstance(feather, bool) or not isinstance(feather, (int, float)):
+        raise MatteError("PARAM_INVALID", "feather 必须是非负数字（像素）")
+    f = float(feather)
+    if not math.isfinite(f) or f < 0:
+        raise MatteError("PARAM_INVALID", "feather 必须是非负数字（像素）")
+    if f > MAX_FEATHER_PX:
+        raise MatteError(
+            "PARAM_INVALID", f"feather 过大（上限 {MAX_FEATHER_PX:g} 像素）"
+        )
+    try:
+        outline_norm = normalize_outline(outline)
+    except ValueError as e:
+        raise MatteError("PARAM_INVALID", str(e)) from e
+    return round(f, 3), outline_norm
+
+
+def _image_effects_dict(
+    feather: float, outline: dict[str, Any] | None
+) -> dict[str, Any]:
+    return {"feather": round(float(feather), 3), "outline": outline}
+
+
+def _dilate_mask(mask: np.ndarray, steps: int) -> np.ndarray:
+    cur = mask
+    for _ in range(max(0, steps)):
+        h, w = cur.shape
+        p = np.pad(cur, 1, mode="edge")
+        out = p[1 : h + 1, 1 : w + 1].copy()
+        for dy in range(3):
+            for dx in range(3):
+                np.maximum(out, p[dy : dy + h, dx : dx + w], out=out)
+        cur = out
+    return cur
+
+
+def render_image_cutout(
+    rgb_img: Image.Image,
+    alpha_u8: np.ndarray,
+    *,
+    feather: float = 0.0,
+    outline: dict[str, Any] | None = None,
+) -> Image.Image:
+    """原图 RGB + alpha 蒙版 → RGBA 抠像；羽化/描边对应视频渲染期的同名效果。"""
+    mask_img = Image.fromarray(alpha_u8, "L")
+    if feather > 0:
+        mask_img = mask_img.filter(ImageFilter.GaussianBlur(radius=float(feather)))
+    mask = np.asarray(mask_img, dtype=np.uint8)
+    rgb_u8 = np.asarray(rgb_img.convert("RGB"), dtype=np.uint8)
+    if not outline:
+        return Image.fromarray(np.dstack([rgb_u8, mask]), "RGBA")
+    from PIL import ImageColor
+
+    oc = ImageColor.getrgb(str(outline.get("color") or "#ffffff"))
+    ol_rgb = np.asarray(oc[:3], dtype=np.float32)
+    stroke_n = max(1, round(float(outline.get("width") or 1)))
+    dil = _dilate_mask(mask, stroke_n)
+    stroke = (
+        np.clip(dil.astype(np.int16) - mask.astype(np.int16), 0, 255).astype(
+            np.float32
+        )
+        / 255.0
+    )
+    fg_a = mask.astype(np.float32) / 255.0
+    out_a = fg_a + stroke * (1.0 - fg_a)
+    rgb_f = rgb_u8.astype(np.float32)
+    rgb_out = (
+        rgb_f * fg_a[..., None]
+        + ol_rgb[None, None, :] * (stroke * (1.0 - fg_a))[..., None]
+    ) / np.maximum(out_a[..., None], 1e-6)
+    rgba = np.dstack([np.clip(rgb_out, 0.0, 255.0), out_a * 255.0])
+    return Image.fromarray(np.round(rgba).astype(np.uint8), "RGBA")
+
+
+def _write_image_file(
+    img: Image.Image, path: Path, *, fmt: str = "PNG", **save_kw: Any
+) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            img.save(tmp, format=fmt, **save_kw)
+            os.replace(tmp, path)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+    except OSError as e:
+        raise MatteError(
+            "OUTPUT_INVALID",
+            f"抠像输出写入失败：{path}（{str(e)[:160]}）",
+            hint="检查输出目录是否存在/可写",
+        ) from e
+
+
+def _copy_file_to(src: Path, dst: Path) -> None:
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+        try:
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dst)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+    except OSError as e:
+        raise MatteError(
+            "OUTPUT_INVALID",
+            f"抠像输出写入失败：{dst}（{str(e)[:160]}）",
+            hint="检查输出目录是否存在/可写",
+        ) from e
+
+
+def _build_image_preview(
+    rgb_img: Image.Image,
+    alpha_u8: np.ndarray,
+    *,
+    coverage: float,
+    cov_stats: dict[str, float],
+    target_label: str | None,
+    target_mode: str,
+    provider: str,
+    warnings: list[dict[str, str]],
+    prompt: str | None,
+) -> Image.Image:
+    w, h = rgb_img.size
+    tw = min(PREVIEW_THUMB_W, w)
+    th = max(2, round(h * tw / max(1, w)))
+    rgb_t = rgb_img.resize((tw, th), Image.Resampling.LANCZOS)
+    alpha_t = Image.fromarray(alpha_u8, "L").resize((tw, th), Image.Resampling.LANCZOS)
+    return build_preview_sheet(
+        [{"t": 0.0, "coverage": coverage, "rgb": rgb_t, "alpha_img": alpha_t}],
+        target=target_label,
+        target_mode=target_mode,
+        model=MODELS["isnet"].name,
+        provider=provider,
+        coverage=cov_stats,
+        warnings=warnings,
+        prompt=prompt,
+    )
+
+
+def _image_prompt_trackings(
+    source: Path,
+    rgb_img: Image.Image,
+    *,
+    w: int,
+    h: int,
+    tlist: list[str],
+    elist: list[str],
+    tokenizer: Any,
+    clipseg_sess: Any,
+    status: Callable[[str], None] | None,
+) -> dict[str, Any]:
+    """单张图片的 CLIPSeg 定位（复用视频的 tracking 结构，关键帧仅 1 张）。"""
+    keep_prompts = [(t, prompt_for_target(t)) for t in tlist]
+    excl_prompts = [(x, prompt_for_target(x)) for x in elist]
+    prompt_cache: dict[str, dict[str, Any]] = {}
+
+    def _track(p: str) -> dict[str, Any]:
+        if p not in prompt_cache:
+            if status is not None:
+                status(f"CLIPSeg 定位目标「{p}」（单张图片）…")
+            prompt_cache[p] = _target_tracking_plan(
+                source,
+                w,
+                h,
+                float(CLIP_KEYFRAME_FPS),
+                prompt=p,
+                tokenizer=tokenizer,
+                clipseg_sess=clipseg_sess,
+                status=status,
+                kf_imgs=[rgb_img],
+            )
+        return prompt_cache[p]
+
+    prompts_out: list[str] = []
+    excl_prompts_out: list[str] = []
+    keep_trackings: list[dict[str, Any]] = []
+    exclude_trackings: list[dict[str, Any]] = []
+    warnings_pre: list[dict[str, str]] = []
+    missing_keep: list[tuple[str, dict[str, Any]]] = []
+    match_count = 0
+    for t, p in keep_prompts:
+        if p not in prompts_out:
+            prompts_out.append(p)
+        tr = _track(p)
+        peak = float(tr.get("peak") or 0.0)
+        if peak < TARGET_MIN_PEAK:
+            missing_keep.append((t, tr))
+        else:
+            keep_trackings.append(tr)
+            mc = tr.get("match_count")
+            if mc is None:
+                mc = len(tr.get("best_candidates") or [])
+            match_count = max(match_count, int(mc))
+    if missing_keep and not keep_trackings:
+        _first_t, first_tr = missing_keep[0]
+        missing_names = "、".join(t for t, _ in missing_keep)
+        peak_min = min(float(tr.get("peak") or 0.0) for _, tr in missing_keep)
+        raise MatteError(
+            "TARGET_NOT_FOUND",
+            f"目标「{missing_names}」定位置信度不足（峰值 {peak_min:.2f} < {TARGET_MIN_PEAK}）",
+            hint=(
+                "换更具体/常见的英文描述（如 \"white flowers on the desk\"、\"a red apple\"）；"
+                "或省略 --target 先看自动主体是否能抠到；不会静默改用自动主体"
+            ),
+            candidates=list(first_tr.get("best_candidates") or []),
+        )
+    if missing_keep and keep_trackings:
+        miss_names = "、".join(t for t, _ in missing_keep)
+        warnings_pre.append(
+            {
+                "code": "TARGET_PARTIAL_MISSING",
+                "message": f"部分目标未定位到：{miss_names}（这些目标不会出现在蒙版里）",
+            }
+        )
+    for x, p in excl_prompts:
+        if p not in excl_prompts_out:
+            excl_prompts_out.append(p)
+        tr = _track(p)
+        peak = float(tr.get("peak") or 0.0)
+        if peak < TARGET_MIN_PEAK:
+            warnings_pre.append(
+                {
+                    "code": "EXCLUDE_NOT_FOUND",
+                    "message": f"排除目标「{x}」未定位到（峰值 {peak:.2f}），已忽略该排除项",
+                }
+            )
+        else:
+            exclude_trackings.append(tr)
+    return {
+        "prompts_out": prompts_out,
+        "excl_prompts_out": excl_prompts_out,
+        "keep_trackings": keep_trackings,
+        "exclude_trackings": exclude_trackings,
+        "warnings_pre": warnings_pre,
+        "match_count": match_count,
+    }
+
+
+def generate_image_matte(
+    ws: Workspace,
+    *,
+    ref: str,
+    target: str | None = None,
+    targets: list[str] | None = None,
+    exclude: list[str] | None = None,
+    model: str = "auto",
+    device: str = "auto",
+    force: bool = False,
+    status: Callable[[str], None] | None = None,
+    start: float = 0.0,
+    end: float | None = None,
+    preview_video: bool = False,
+    feather: float = 0.0,
+    outline: Any = None,
+    image_out: str | Path | None = None,
+) -> dict[str, Any]:
+    """单张图片抠像：不走 prep/视频解码，直接输出 RGBA PNG（原图 RGB + alpha 蒙版）。"""
+    t_start = time.monotonic()
+    ws.ensure()
+    bad_params: list[str] = []
+    if start not in (0, 0.0) or end is not None:
+        bad_params.append("--start/--end")
+    if preview_video:
+        bad_params.append("--preview-video")
+    if bad_params:
+        raise MatteError(
+            "PARAM_INVALID",
+            f"图片输入不支持视频专用参数：{'、'.join(bad_params)}（图片是静态单帧，没有时间轴/动态预览）",
+            hint="图片输入直接输出 RGBA 透明底 PNG：cutlens matte photo.jpg -w ws -o cutout.png",
+        )
+    norm_model = (
+        MODEL_ALIASES.get(model.strip().lower(), "") if isinstance(model, str) else ""
+    )
+    if not norm_model:
+        raise MatteError("MODEL_INVALID", f"不支持的模型：{model}（只支持 auto/isnet）")
+    try:
+        tlist = _targets_from_args(target, targets)
+        elist = _clean_target_entries(exclude, "exclude")
+    except ValueError as e:
+        raise MatteError("PARAM_INVALID", str(e)) from e
+    feather_v, outline_v = _image_validate_effects(feather, outline)
+    out_path: Path | None = None
+    if image_out is not None:
+        out_path = Path(image_out)
+        if out_path.exists() and out_path.is_dir():
+            raise MatteError(
+                "OUTPUT_INVALID",
+                f"图片抠像输出需要 .png 文件路径，不是目录：{out_path}",
+                hint="例如 -o cutout.png",
+            )
+        if out_path.suffix.lower() != ".png":
+            raise MatteError(
+                "OUTPUT_INVALID",
+                f"图片抠像输出只支持 .png（当前 {out_path.suffix or '(无后缀)'}）；"
+                ".jpg 等格式没有透明通道",
+                hint="把 -o 改成 .png 路径，例如 -o cutout.png",
+            )
+    src, rgb_img = resolve_image_source(ref)
+    source = src.path
+    w, h = src.width, src.height
+    work_w, work_h = image_matte_geometry(w, h)
+    work_img = (
+        rgb_img
+        if (work_w, work_h) == (w, h)
+        else rgb_img.resize((work_w, work_h), Image.Resampling.LANCZOS)
+    )
+    effects = _image_effects_dict(feather_v, outline_v)
+
+    if not force:
+        hit = _load_image_cache(
+            ws,
+            image_id=src.image_id,
+            source=source,
+            width=w,
+            height=h,
+            tlist=tlist,
+            elist=elist,
+            model=norm_model,
+        )
+        if hit is not None:
+            _mid, mdir, manifest = hit
+            alpha_file = mdir / str(manifest.get("alpha_file") or "alpha.png")
+            cutout_file = mdir / str(manifest.get("cutout_file") or "cutout.png")
+            preview_file = mdir / str(manifest.get("preview_file") or "preview.jpg")
+            with Image.open(alpha_file) as aim:
+                alpha_u8 = np.asarray(aim.convert("L"), dtype=np.uint8)
+            if not preview_file.is_file():
+                cov_prev = float((alpha_u8 > 127).mean())
+                cov_r = round(cov_prev, 6)
+                cov_stats_prev = manifest.get("coverage") or {
+                    "mean": cov_r,
+                    "min": cov_r,
+                    "max": cov_r,
+                }
+                prev_img = _build_image_preview(
+                    rgb_img,
+                    alpha_u8,
+                    coverage=cov_prev,
+                    cov_stats=cov_stats_prev,
+                    target_label=matte_target_label(tlist) if tlist else None,
+                    target_mode="specified" if tlist else "auto",
+                    provider=str(manifest.get("provider") or ""),
+                    warnings=list(manifest.get("warnings") or []),
+                    prompt=manifest.get("prompt"),
+                )
+                _write_image_file(prev_img, preview_file, fmt="JPEG", quality=90)
+            if manifest.get("cutout_effects") != effects or not cutout_file.is_file():
+                cutout_img = render_image_cutout(
+                    rgb_img, alpha_u8, feather=feather_v, outline=outline_v
+                )
+                _write_image_file(cutout_img, cutout_file, fmt="PNG")
+                manifest = dict(manifest)
+                manifest["cutout_effects"] = effects
+                (mdir / "manifest.json").write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            final_out = out_path if out_path is not None else cutout_file
+            if out_path is not None and out_path.resolve() != cutout_file.resolve():
+                _copy_file_to(cutout_file, out_path)
+            return _image_result_from_manifest(
+                ws, mdir, manifest, cached=True, image_out_path=final_out
+            )
+
+    isnet_paths = ensure_model("isnet", on_status=status)
+    isnet_sess, provider, ort_version = _create_isnet_session(
+        isnet_paths["model"], device=device
+    )
+    keep_prompts = [(t, prompt_for_target(t)) for t in tlist]
+    excl_prompts = [(x, prompt_for_target(x)) for x in elist]
+    prompts_out: list[str] = []
+    excl_prompts_out: list[str] = []
+    keep_trackings: list[dict[str, Any]] = []
+    exclude_trackings: list[dict[str, Any]] = []
+    warnings_pre: list[dict[str, str]] = []
+    match_count = 0
+    if keep_prompts or excl_prompts:
+        clip_paths = ensure_model("clipseg", on_status=status)
+        tokenizer = _make_tokenizer(clip_paths["tokenizer"])
+        clipseg_sess, _, _ = _create_clipseg_session(clip_paths["model"])
+        tr_info = _image_prompt_trackings(
+            source,
+            work_img,
+            w=work_w,
+            h=work_h,
+            tlist=tlist,
+            elist=elist,
+            tokenizer=tokenizer,
+            clipseg_sess=clipseg_sess,
+            status=status,
+        )
+        prompts_out = tr_info["prompts_out"]
+        excl_prompts_out = tr_info["excl_prompts_out"]
+        keep_trackings = tr_info["keep_trackings"]
+        exclude_trackings = tr_info["exclude_trackings"]
+        warnings_pre = tr_info["warnings_pre"]
+        match_count = int(tr_info["match_count"])
+    prompt = prompts_out[0] if len(prompts_out) == 1 else None
+    target_label = matte_target_label(tlist) if tlist else None
+
+    isnet_frames = 0
+    clip_fallback_frames = 0
+    if tlist:
+        keep_alphas: list[np.ndarray] = []
+        any_isnet = False
+        for tr in keep_trackings:
+            a, used_isnet = _alpha_from_tracking(
+                0.0, work_img, w=work_w, h=work_h, tracking=tr, isnet_sess=isnet_sess
+            )
+            keep_alphas.append(a)
+            any_isnet = any_isnet or used_isnet
+        if keep_alphas:
+            alpha = np.maximum.reduce(keep_alphas)
+        else:
+            alpha = np.zeros((work_h, work_w), dtype=np.float32)
+        if any_isnet:
+            isnet_frames = 1
+        else:
+            clip_fallback_frames = 1
+    else:
+        raw = _isnet_predict(isnet_sess, work_img)
+        alpha = _remap_alpha(raw)
+        isnet_frames = 1
+    if exclude_trackings:
+        excl_alphas: list[np.ndarray] = []
+        for tr in exclude_trackings:
+            ea, _ = _alpha_from_tracking(
+                0.0, work_img, w=work_w, h=work_h, tracking=tr, isnet_sess=isnet_sess
+            )
+            excl_alphas.append(ea)
+        alpha = np.clip(alpha - np.maximum.reduce(excl_alphas), 0.0, 1.0)
+    work_a_u8 = (np.clip(alpha, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    if (work_w, work_h) != (w, h):
+        alpha_u8 = np.asarray(
+            Image.fromarray(work_a_u8, "L").resize(
+                (w, h), Image.Resampling.LANCZOS
+            ),
+            dtype=np.uint8,
+        )
+    else:
+        alpha_u8 = work_a_u8
+    cov = float((alpha_u8 > 127).mean())
+    if tlist:
+        if cov < 0.0005:
+            raise MatteError(
+                "TARGET_NOT_FOUND",
+                f"目标「{target_label}」未检出（覆盖 {cov * 100:.2f}%）",
+                hint="目标可能太小/被遮挡/描述不准；换英文更具体描述，或省略 --target 用自动主体",
+                candidates=(
+                    list(keep_trackings[0].get("best_candidates") or [])
+                    if keep_trackings
+                    else []
+                ),
+            )
+    elif cov < 0.001:
+        raise MatteError(
+            "EMPTY_MATTE",
+            f"自动主体蒙版几乎为空（覆盖 {cov * 100:.2f}%）",
+            hint="图片可能过暗/主体不明显/背景太杂；可传 --target 明确目标",
+        )
+    cov_r = round(cov, 6)
+    cov_stats = {"mean": cov_r, "min": cov_r, "max": cov_r}
+    warnings: list[dict[str, str]] = list(warnings_pre)
+    if cov < 0.01:
+        warnings.append(
+            {
+                "code": "LOW_COVERAGE",
+                "message": f"覆盖仅 {cov * 100:.2f}%，确认目标是否太小/未被抠到",
+            }
+        )
+    if cov > 0.70 or cov > 0.98:
+        warnings.append(
+            {
+                "code": "HIGH_COVERAGE",
+                "message": "蒙版覆盖过高，可能整张图被选中/背景未去掉",
+            }
+        )
+    if tlist:
+        ambiguous = any(
+            int(tr.get("multi_frames") or 0) >= 1 for tr in keep_trackings
+        ) or (match_count >= 2 and len(keep_trackings) >= 2)
+        if ambiguous:
+            warnings.append(
+                {
+                    "code": "TARGET_AMBIGUOUS",
+                    "message": "图中出现多个同类候选，每个目标当前只保留最匹配的一个（目标可写更具体）",
+                }
+            )
+    preview = _build_image_preview(
+        work_img,
+        work_a_u8,
+        coverage=cov,
+        cov_stats=cov_stats,
+        target_label=target_label,
+        target_mode="specified" if tlist else "auto",
+        provider=provider,
+        warnings=warnings,
+        prompt=prompt,
+    )
+    cutout_img = render_image_cutout(
+        rgb_img, alpha_u8, feather=feather_v, outline=outline_v
+    )
+    st = source.stat()
+    parent = matte_dirs(ws)
+    parent.mkdir(parents=True, exist_ok=True)
+    mid = build_image_matte_id(
+        image_id=src.image_id,
+        source=source,
+        width=w,
+        height=h,
+        targets=tlist,
+        exclude=elist,
+        model=norm_model,
+    )
+    mdir = parent / mid
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{mid}.", dir=str(parent)))
+    uses_text = bool(keep_prompts or excl_prompts)
+    try:
+        Image.fromarray(alpha_u8, "L").save(tmp_dir / "alpha.png", format="PNG")
+        cutout_img.save(tmp_dir / "cutout.png", format="PNG")
+        preview.save(tmp_dir / "preview.jpg", format="JPEG", quality=90)
+        manifest: dict[str, Any] = {
+            "schema_version": MATTE_SCHEMA_VERSION,
+            "cache_version": CACHE_VERSION,
+            "matte_id": mid,
+            "source_kind": "image",
+            "image_id": src.image_id,
+            "source": {
+                "path": str(source),
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+            },
+            "target": tlist[0] if len(tlist) == 1 else None,
+            "targets": tlist,
+            "exclude": elist,
+            "target_mode": "specified" if tlist else "auto",
+            "prompt": prompt,
+            "prompts": prompts_out,
+            "prompts_exclude": excl_prompts_out,
+            "model": MODELS["isnet"].name,
+            "model_sha256": MODELS["isnet"].files["model"].sha256,
+            "model_license": MODELS["isnet"].license,
+            "text_model": MODELS["clipseg"].name if uses_text else None,
+            "text_model_sha256": (
+                MODELS["clipseg"].files["model"].sha256 if uses_text else None
+            ),
+            "provider": provider,
+            "ort_version": ort_version,
+            "width": w,
+            "height": h,
+            "frames": 1,
+            "alpha_file": "alpha.png",
+            "preview_file": "preview.jpg",
+            "cutout_file": "cutout.png",
+            "cutout_effects": effects,
+            "coverage_definition": "fraction of pixels with alpha > 0.5",
+            "coverage": cov_stats,
+            "match_count": match_count,
+            "refine": {
+                "isnet_frames": isnet_frames,
+                "clipseg_fallback_frames": clip_fallback_frames,
+                "alpha_low": ALPHA_LOW,
+                "alpha_high": ALPHA_HIGH,
+            },
+            "warnings": warnings,
+            "needs_review": bool(warnings),
+            "elapsed_s": round(time.monotonic() - t_start, 2),
+            "samples": [{"t": 0.0, "coverage": round(cov, 4)}],
+        }
+        (tmp_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        if mdir.exists():
+            shutil.rmtree(mdir)
+        os.replace(tmp_dir, mdir)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    cache_cutout = mdir / "cutout.png"
+    if out_path is not None and out_path.resolve() != cache_cutout.resolve():
+        _write_image_file(cutout_img, out_path, fmt="PNG")
+    final_manifest = _load_manifest(mdir)
+    assert final_manifest is not None
+    final_out = out_path if out_path is not None else cache_cutout
+    return _image_result_from_manifest(
+        ws, mdir, final_manifest, cached=False, image_out_path=final_out
+    )
+
+
 def generate_matte(
     ws: Workspace,
     *,
@@ -2059,8 +2898,29 @@ def generate_matte(
     start: float = 0.0,
     end: float | None = None,
     preview_video: bool = False,
+    feather: float = 0.0,
+    outline: Any = None,
+    image_out: str | Path | None = None,
 ) -> dict[str, Any]:
-    """生成（或复用）抠像蒙版：缓存 alpha.mp4 + manifest.json + preview.jpg。"""
+    """生成（或复用）抠像蒙版：视频缓存 alpha.mp4；图片（jpg/jpeg/png/webp/bmp）直接输出 RGBA PNG。"""
+    if is_image_ref(ref):
+        return generate_image_matte(
+            ws,
+            ref=ref,
+            target=target,
+            targets=targets,
+            exclude=exclude,
+            model=model,
+            device=device,
+            force=force,
+            status=status,
+            start=start,
+            end=end,
+            preview_video=preview_video,
+            feather=feather,
+            outline=outline,
+            image_out=image_out,
+        )
     t_start = time.monotonic()
     ws.ensure()
     src = resolve_source(ws, ref)

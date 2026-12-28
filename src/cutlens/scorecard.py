@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 from typing import Any
 
@@ -15,6 +14,7 @@ from cutlens.budget import workspace_bill
 from cutlens.index import FrameIndex
 from cutlens.matte import matte_usage
 from cutlens.notes import get_chapter_notes, get_notes
+from cutlens.reads import read_meter
 from cutlens.shots import build_shot_table
 from cutlens.workspace import Workspace
 
@@ -96,45 +96,11 @@ def _coverage(ws: Workspace) -> dict[str, int]:
 
 
 def _read_meter(ws: Workspace, bill: dict[str, Any]) -> dict[str, Any]:
-    conn = ws.connect()
-    try:
-        rows = conn.execute(
-            "SELECT detail FROM events WHERE step = 'read.image' ORDER BY id"
-        ).fetchall()
-    finally:
-        conn.close()
-    counts = {"sheet": 0, "frame": 0, "other": 0}
-    distinct: set[str] = set()
-    for r in rows:
-        try:
-            detail = json.loads(r["detail"]) if r["detail"] else {}
-        except ValueError:
-            detail = {}
-        if not isinstance(detail, dict):
-            detail = {}
-        kind = str(detail.get("kind") or "other")
-        if kind not in counts:
-            kind = "other"
-        counts[kind] += 1
-        path = str(detail.get("path") or "")
-        if path:
-            distinct.add(path)
-    total = len(rows)
-    return {
-        "measured": total > 0,
-        "images_read": total,
-        "sheet_reads": counts["sheet"],
-        "frame_reads": counts["frame"],
-        "other_reads": counts["other"],
-        "distinct_images": len(distinct),
-        "available_sheets": int(bill.get("sheets") or 0),
-        "available_single_frames": int(bill.get("vision_frames_read") or 0),
-        "note": (
-            "自报读图账（cutlens read-log 的 read.image 事件；非平台 usage 实测）"
-            if total > 0
-            else "尚未记录 read.image：读完图可批量 cutlens read-log <拼图/单帧路径...> -w <ws>"
-        ),
-    }
+    return read_meter(
+        ws,
+        available_sheets=int(bill.get("sheets") or 0),
+        available_single_frames=int(bill.get("vision_frames_read") or 0),
+    )
 
 
 def scorecard(ws: Workspace) -> dict[str, Any]:
@@ -173,9 +139,12 @@ def scorecard(ws: Workspace) -> dict[str, Any]:
         "R_est 成色取决于真实视觉计费）"
     )
     if not reads["measured"]:
+        cmd = reads.get("read_log_command") or (
+            "cutlens read-log <拼图/单帧路径...> -w <ws>"
+        )
         hints.append(
-            "读图计量：尚未记录 read.image；读完图可批量 "
-            "cutlens read-log <拼图/单帧路径...> -w <ws>（本地 0 token）"
+            f"读图计量：未记录 read.image（read-log 未记账，0 不代表真没读图）；"
+            f"记账：{cmd}（本地 0 token）"
         )
     hints.append("R_meas 未接入：当前只有估算上界 R_est；验收成绩只认实测台账")
     return {
@@ -227,8 +196,12 @@ def format_scorecard(card: dict[str, Any]) -> str:
             f"{reads['available_sheets']} 张 / 单帧候选 {reads['available_single_frames']}"
         )
     else:
+        cmd = reads.get("read_log_command") or (
+            "cutlens read-log <拼图/单帧路径...> -w <ws>"
+        )
         reads_txt = (
-            f"未记录 read.image（可用 cutlens read-log 批量记账）· "
+            f"未记录 read.image（read-log 未记账，0 不代表真没读图；用 "
+            f"{cmd} 记账）· "
             f"可用拼图 {reads['available_sheets']} 张 / "
             f"单帧候选 {reads['available_single_frames']}"
         )

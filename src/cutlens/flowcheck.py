@@ -18,6 +18,7 @@ from cutlens.recipes import get_recipe
 from cutlens.video import require_ffmpeg
 
 SR = 22050
+A1_SILENCE_RMS = 10 ** (-50.0 / 20.0)
 
 
 def _rms_at(src: Path, t: float, window: float = 0.25) -> float:
@@ -92,11 +93,16 @@ def flow_check(
         has_transitions = any(s.get("transition_after") for s in segs[:-1]) or bool(
             plan.get("fade_out") or plan.get("black_tail")
         )
+        has_overlap_parts = bool(parts) and any(
+            isinstance(p, dict) and p.get("type") == "overlap" for p in parts
+        )
         seg_out_spans: list[tuple[float, float]] = []
         if parts:
             acc_parts = 0.0
             for p in parts:
-                dur_p = float(p.get("dur", 0.0))
+                if not isinstance(p, dict):
+                    continue
+                dur_p = float(p.get("dur", 0.0) or 0.0)
                 if p.get("type") == "seg":
                     seg_out_spans.append((acc_parts, acc_parts + dur_p))
                 acc_parts += dur_p
@@ -129,10 +135,35 @@ def flow_check(
             nonlocal score
             if left < 0 or right < 0:
                 return
+            left_silent = left < A1_SILENCE_RMS
+            right_silent = right < A1_SILENCE_RMS
+            if left_silent and right_silent:
+                return
+            seg_no = _seam_seg_no(boundary)
+            if left_silent or right_silent:
+                direction = "静音→有声" if left_silent else "有声→静音"
+                finding: dict[str, Any] = {
+                    "level": "warn",
+                    "rule": "A1",
+                    "t": round(boundary, 2),
+                    "out_t": round(boundary, 2),
+                    "message": (
+                        f"剪点 {boundary:.2f}s 处{direction}"
+                        "（一侧近静音，听感会「跳」）"
+                    ),
+                    "direction": direction,
+                    "silent_side": "left" if left_silent else "right",
+                    "left_rms": round(left, 5),
+                    "right_rms": round(right, 5),
+                }
+                if seg_no is not None:
+                    finding["seg"] = seg_no
+                findings.append(finding)
+                score -= 1
+                return
             db = abs(20 * np.log10((right + 1e-9) / (left + 1e-9)))
             if db > jump_db:
-                seg_no = _seam_seg_no(boundary)
-                finding: dict[str, Any] = {
+                finding = {
                     "level": "warn",
                     "rule": "A1",
                     "t": round(boundary, 2),
@@ -145,22 +176,52 @@ def flow_check(
                 score -= 1
 
         if parts:
-            # 相邻有声段之间取样（转场两侧都查），不再按段下标错位（剪辑师残留#1）
-            seg_spans: list[tuple[float, float]] = []
+            # 相邻有声段之间取样（转场两侧都查），不再按段下标错位（剪辑师残留#1）；
+            # 重叠转场（overlap part）两侧是交叉淡化，A1 不跨 overlap 直接比较，避免误报。
+            seg_info: list[dict[str, Any]] = []
             accp = 0.0
+            pending_overlap = False
             for p in parts:
-                dur_p = float(p.get("dur", 0.0))
-                if p.get("type") == "seg":
-                    seg_spans.append((accp, accp + dur_p))
+                if not isinstance(p, dict):
+                    continue
+                dur_p = float(p.get("dur", 0.0) or 0.0)
+                ptype = str(p.get("type", "seg"))
+                if ptype == "seg":
+                    seg_info.append(
+                        {
+                            "start": accp,
+                            "end": accp + dur_p,
+                            "after_overlap": pending_overlap,
+                        }
+                    )
+                    pending_overlap = False
+                elif ptype == "overlap":
+                    pending_overlap = True
                 accp += dur_p
-            for k in range(len(seg_spans) - 1):
-                out_left = seg_spans[k][1]
-                out_right = seg_spans[k + 1][0]
-                _check_seam(
-                    out_left,
-                    _rms_at(rendered, max(0.0, out_left - 0.3)),
-                    _rms_at(rendered, out_right + 0.05),
-                )
+            for k in range(len(seg_info) - 1):
+                cur = seg_info[k]
+                nxt = seg_info[k + 1]
+                if nxt["after_overlap"]:
+                    continue
+                out_left = float(cur["end"])
+                out_right = float(nxt["start"])
+                if has_overlap_parts:
+                    # 取样窗夹在各自主段内，避免窗尾扫进相邻重叠区/交叉淡化
+                    left_start = max(float(cur["start"]), out_left - 0.3)
+                    left_win = min(0.25, max(0.02, out_left - 0.05 - left_start))
+                    right_start = out_right + 0.05
+                    right_win = min(0.25, max(0.02, float(nxt["end"]) - right_start))
+                    _check_seam(
+                        out_left,
+                        _rms_at(rendered, left_start, window=left_win),
+                        _rms_at(rendered, right_start, window=right_win),
+                    )
+                else:
+                    _check_seam(
+                        out_left,
+                        _rms_at(rendered, max(0.0, out_left - 0.3)),
+                        _rms_at(rendered, out_right + 0.05),
+                    )
         else:
             acc = 0.0
             for i in range(len(segs) - 1):
@@ -171,12 +232,14 @@ def flow_check(
                     _rms_at(rendered, acc + 0.05),
                 )
 
-        # 2) 节奏 vs 配方
+        # 2) 节奏 vs 配方（含重叠时按成片 parts 的段内主区间算，不把重叠窗算进单段时长）
         lo, hi = recipe.shot_sec
         for i, s in enumerate(segs, start=1):
             dur = float(s["end_t"]) - float(s["start_t"])
             span = seg_out_spans[i - 1] if i - 1 < len(seg_out_spans) else None
             out_t = round(span[0], 3) if span is not None else float(s["start_t"])
+            if has_overlap_parts and span is not None:
+                dur = float(span[1]) - float(span[0])
             if dur > hi * 1.5:
                 findings.append(
                     {

@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from cutlens.lint import format_findings, lint_plan
+import pytest
+
+from cutlens.lint import (
+    LINT_STYLES,
+    format_findings,
+    lint_plan,
+    normalize_lint_style,
+    run_lint,
+)
 from cutlens.recipes import get_recipe, list_recipes, recipe_director_block
 
 
@@ -56,3 +64,47 @@ def test_lint_catches_violations():
         r,
     )
     assert ok == [], format_findings(ok)
+
+
+def test_lint_styles_long_take_alias_and_invalid():
+    assert LINT_STYLES == ("standard", "full_clip", "long_take")
+    assert normalize_lint_style("story") == "long_take"
+    assert normalize_lint_style(" Story ") == "long_take"
+    assert normalize_lint_style("long-take") == "long_take"
+    assert normalize_lint_style("full_clip") == "full_clip"
+    assert normalize_lint_style("") == "standard"
+    with pytest.raises(ValueError, match="long_take"):
+        normalize_lint_style("storyboard")
+    with pytest.raises(ValueError, match="story"):
+        normalize_lint_style("mystery")
+
+
+def _long_segments() -> list[dict[str, object]]:
+    return [
+        {"start_t": 0, "end_t": 11, "reason": "长镜头开场"},
+        {"start_t": 11, "end_t": 23, "reason": "过程完整保留"},
+        {"start_t": 23, "end_t": 34, "reason": "长镜收束"},
+    ]
+
+
+def test_lint_long_take_suppresses_rhythm_and_keeps_structure():
+    r = get_recipe("warm-story")
+    plan = _plan(_long_segments())
+    std = lint_plan(plan, r)
+    assert {f.rule for f in std} == {"R1", "R2", "R3"}
+    assert all(f.level == "warn" for f in std)
+
+    assert lint_plan({**plan, "style": "long_take"}, r) == []
+    assert lint_plan({**plan, "style": "story"}, r) == []
+    rep = run_lint({**plan, "style": "story"}, r)
+    assert rep.style == "long_take"
+    assert rep.findings == [] and len(rep.suppressed) == 7
+
+    bad_segments = _long_segments()
+    bad_segments[0]["transition_after"] = "fade_black"
+    bad = {**plan, "style": "story", "segments": bad_segments}
+    rep_bad = run_lint(bad, r)
+    assert rep_bad.style == "long_take"
+    assert [f.rule for f in rep_bad.errors] == ["R5"]
+    assert rep_bad.warnings == []
+    assert len(rep_bad.suppressed) == 7

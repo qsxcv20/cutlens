@@ -1,123 +1,127 @@
 ---
 name: cutlens
-description: 'Use cutlens as the agent-friendly video-editing CLI — the AI Agent is the director and cutlens is its hands: index footage into a vector frame/asset library, use vectors and change curves to skip duplicate or little-changed frames and tell the AI which frames actually changed, export a cheap shot table for decisions, freeze first-pass understanding into notes, write an edit plan (segments + transitions from imported assets), render the final MP4, and show the whole process in a local UI. Goal: lower token cost than feeding videos straight to the AI, without giving up quality or speed. Trigger when the user wants to edit or cut footage into a final video (剪视频/剪成XX/自动剪辑/出成片), find moments in footage (找镜头), import transitions or effects or sticker assets (素材/转场/特效导入), transcribe speech into notes (语音转写/场记), or watch the AI editing process (过程界面/剪辑过程). The AI director is this conversation (MiMo): decisions are made here from the shot table; cutlens has no LLM of its own.'
+description: '视频剪辑 CLI cutlens：AI 当导演，本地向量索引/镜头表/场记 notes/配乐分析/语音活动 VAD/剪辑计划/渲染/特效预览/抠蒙版（视频或图片）/字幕/QC。Use when the user wants to edit or cut video into a final video, find moments, transcribe speech into notes, import transitions/effects, preview an effect, cut out an object from video or photo, or check an edited video (剪视频/剪成XX/自动剪辑/出成片/找镜头/场记/语音转写/卡点/转场/特效/透视贴图/字幕/抠像/质检). Plan-first, low-token: inspect data first and only read needed frames.'
 ---
 
 # cutlens — 给 AI Agent 当手的剪辑 CLI（MiMo 当导演）
 
-> **唯一目标**：做一个能够让 AI Agent 好用的 CLI。作为 AI 的手来剪视频，并且在保质量、保速度的情况下，还要比正常把一堆视频导给 AI 的方案所消耗的 token 更低。
-> 省 token 的顺序：本地先算（向量/变化曲线筛掉重复和少变化的画面，AI 只读该读的帧）→ 少往返（能一条命令做的别拆多步）→ 输出瘦身（长报告别整段贴）。
+目标：让 AI 用最小上下文剪出好成片。省 token 顺序：本地先算（向量/变化曲线/场记）→ 少往返（批量命令）→ 输出瘦身（摘要优先）→ 未改段不重看。
 
-用户给素材和一句话意图（如"剪成 30 秒高燃"），**你（MiMo）就是决策的大模型**：读镜头表 →
-写剪辑计划 → 调 cutlens 渲染成片。cutlens 没有独立 LLM 进程，决策就在本对话里完成。
+## 五条硬规矩（优先于下面的快捷示例）
+
+1. **先计划、后开剪**：任何剪辑任务先理解素材并写计划，先把**中文剪辑计划**给用户确认：逐段列「段号｜素材/源起止秒｜时长｜理由｜转场或特效｜预计成片时间」，并给出总时长与本次改动的段。用户提出修改就改计划；**用户明确同意前不 render、不写自写合成器、不产出成片**。同意后才剪原片，且只改用户点名的段与参数。
+2. **未改段不重看**：帧向量/函数、镜头表、场记和历史都已入库。已确认且未变更的段不再看图（`Read`/`read_image`）、不重看整片故事板、不重跑第一遍理解；只重算受影响段和相邻接缝的数值（时长偏移/帧数/拍点/响度/剪点/黑场/帧数），`qc` 现在也接受 `-w ws`。只有三种情况才看局部图：首次理解新素材、新增源区间或新的视觉判断、数值 QC 命中异常时看对应异常格。**读完图立刻批量记账**：`python -m cutlens read-log <读过的图片路径...> -w ws`（Kimi Code 的读图工具是 `Read`，不会自动记 `read.image`；不记账 `scorecard`/`bill` 显示「未记录 read.image」）。
+3. **验收先零图 QC**：每次改完先跑 `qc out.mp4 --json`（可带 `-w ws`；只改中间段就加 `--range START-END`），看紧凑 pass/warn/fail；只有异常才加 `--sheet-out` 看异常帧联系表；禁止逐张重读整片 QC 图或全片故事板。出片前 `render --dry-run --json` 先看 `qc_preflight`：内部源剪点 `internal_cuts`（保留段内的源片快切点）与疑似软接缝 `soft_seams`（硬接缝两边界帧视觉差 <0.08 → 成片可能被 qc 判缺剪点，换入出点或加转场/重叠）；`qc --expected-edl out.mp4.cuts.json` 会把内部剪点按「命中/忽略」核对（不算 UNEXPECTED_CUT、缺失不报错）。
+4. **改完 plan 先 `plan diff`、只读 delta**：每次改完 `plan.json` 先跑 `plan diff plan.json -w ws --json --fields summary,counts.modified,unchanged_indexes,modified.changes.field`（默认对比 `--against last` 上次快照，也可给快照 id/唯一前缀）。diff 未提及的段（`unchanged_indexes`）一律视为未变，**禁止**重读其 `shots`/`notes`/故事板/单帧；只读 `added/modified/removed/global` 与 `film.affected_range` 点名的段。快照由 `render --dry-run`/`render` 成功后自动留在 `<ws>/plans/`（内容寻址+latest，幂等；失败不留），首次无快照可先 `plan snapshot plan.json -w ws`；`plan diff` 的成片时间是计划级估算，实际帧格/吸附以 `render --dry-run`/`<out>.cuts.json` 为准。
+5. **出片前查重复候选、大输出只读回执**：写完/改完 `plan.json`、`render` 前先跑 `repeats --plan plan.json -w ws --json`（本地 0 token，全量逐帧帧对帧对比全片、无固定 10 帧窗口；默认 `--min-frames 2` 只报连续 ≥2 帧命中段，按 `evidence_score` 排序/截断）；plan 候选带 `within_segment/cross_segment`（左右落在同一计划段 / 跨段）与 `left_segment/right_segment`，只关心跨段重用加 `--only-cross-segment`（仅 `--plan`、纯开关；同段候选只计数不占 `--max-candidates` 名额，`source_overlaps` 仍单独报告）；只看候选（必要时 `--sheet` 看 ≤5 候选联系表），**不重读全片**；候选只是画面向量相似、不自动删，是给大模型/人最终判断的提示（`needs_llm_review:true`），是否故意重复交大模型/人判断。任何命令超全局输出预算（默认 6000 字符；`CUTLENS_OUTPUT_BUDGET` 可调，`--max-output N`/`--no-output-budget` 覆盖）会把完整输出落盘并给回执；之后只用 `result show` 取所需字段/行（`--fields/--path/--limit/--offset` 或文本 `--head/--tail/--lines/--grep`），**禁止直接 cat/整篇读回整个落盘文件**；优先 `--summary`/`--fields` 少产出。
 
 ## 运行方式
 
-在 cutlens 仓库根目录（含 `pyproject.toml` 的目录）执行：
+在 cutlens 仓库根目录（含 `pyproject.toml`）执行，推荐入口（Windows 上另一个会话开着 `cutlens view` 占用 exe 时也不锁）：
 
 ```powershell
-uv run cutlens <命令> -w <工作区>
+uv run --no-sync python -m cutlens <命令> -w <工作区>
 ```
 
-需要 PATH 里有 ffmpeg。同一素材的多条命令用同一个 `-w` 工作区。视频用路径或 video_id 指认。
+需 PATH 有 ffmpeg；同一素材用同一 `-w` 和 `video_id`。视频用路径或 video_id 指认。
 
-## 你（AI 导演）的工作流
+### Kimi Code 适配（实测注意）
 
-1. **入库**：单条 `uv run cutlens analyze 视频.mp4 -w ws --fps 1`；多源/多文件用 **`uv run cutlens prep a.mp4 b.mp4 c.mp4 -w ws --json`**（一条命令做完 analyze+节拍+镜头表+音频导出，13 源从 52 次往返压成 1 次；已入库的自动跳过分析）→ 记下 video_id（本地免费）。
-2. **第一遍读懂（唯一一次语义理解，画面 + 语音）**：
-   - 画面（**默认先拼图后单帧**，省额度）：先 `uv run cutlens shots video_id -w ws --summary`。速览直接给：**章级故事板路径 + 清单 json**（`拼图（N 格）：...jpg ｜ 清单：...json`，每章一张 4–12 格、单格 ≥300px、格内烧时间码）+ 一行一镜的**拼图格区间**（`拼图格#3–#8（6格）` 表示该镜覆盖这些格；单格时只写 `#k`）+ 每镜**单帧文件名**（在头部帧目录下，核细节用）+ 头部**快切点**（ffmpeg scene 候选刀位参考，**不是自动刀位**，闪白/黑场也会计）与图例。
-     ① 先逐章 `read_image` 读拼图（一章一张，看连贯性/顺序/场景变化，不逐张读单帧）——这就是「把要读的图压成一个大章」；`⚠` 重复候选镜头连拼图格一起跳过。
-     ② 只有小字/字幕/表情/眨眼/贺卡文字/分屏细节/刀口核验才回**单帧**：用镜行「单帧：frame_xxxxxx.jpg」拼头部帧目录（或 `--json` 的 `rep_frame_path`）；清单 json 有每格时间码。
-     `shots` 默认生成并缓存故事板（`ws/sheets/<vid>_ch<章>_<格数>.jpg` + 同名 `.json`；选帧已做快切 burst 合并、清晰度避让、跨段近似去重，空位补「章尾 END」卡；`--no-storyboard` 可关，`--scene-threshold 0.2` 调灵敏度，`--force` 经 `sheet --chapters` 重生成）。`--json` 含 `scene_cuts_t`/每镜 `subcuts_t`/每镜 `sheet_cells`+`sheet_cell`/顶层 `storyboards`（不重复塞路径）。报错/无板时 summary 镜行回退给单帧完整路径。需要全文场记/语音/动量时再看完整 `shots`。这是「向量/动量先告诉你哪里变了、哪里重复」的读帧闸门：不逐帧全读，但「变化少 ≠ 不重要」，要用到的静止特写照样读。验收试剪可批量 `cutlens read-log <读过的拼图/单帧路径...> -w ws` 记账，`scorecard` 统计真实读图数。
-      长静帧/照片流加 `--stable`：返回 `holds`/`stable`（相邻帧动量 ≤0.03 持续 ≥3s；口播/字幕变化用音频起伏门控断开；**不改镜头切分与编号**），一个 hold 只读一张代表帧，`saved_reads` 是**估算**的省读张数（摘要/--json 都标估算）。被并成一镜的长区间（几十秒到几分钟）别逐秒抽帧/自制联系表：`cutlens sheet <vid> -w ws --range START-END --fps F`（或只给 `--fps` 默认整段）走联系表模式——默认 4×4=16 格、格宽 ≥240px（横 480×270/竖 270×480）、烧源时间码、长段自动降采样（`auto_downsampled/effective_fps/requested_fps`）、写同名 `.json` 清单；一张图看全段，`saved_reads` 是估算；不能与 `--chapters` 或 `--start/--end` 混用，非法 range/fps/cells 会报中文错误并退出 1。旧 `--cells 4/8/16` 不带 `--fps/--range` 仍是原单张用法。
-   - 语音：`uv run cutlens audio video_id -w ws` 按镜头段导出 16kHz wav → 用 **asr_transcribe**
-     逐个转写（每段 ≤88s，长段已自动切块，转写后按 shot 拼回）；
-   - 固化：把每段的**画面理解 + 语音转写**写成场记（镜头级 + 章级两层）：
-   ```json
-   {"notes": [
-     {"chapter": 1, "start_t": 0.0, "end_t": 60.0, "text": "第一章：女孩递围巾，猫耳嘴硬到脸红"},
-     {"shot": 1, "start_t": 0.0, "end_t": 3.0, "text": "女孩递围巾，中景，暖色", "audio": "给你，拿好了"},
-     …
-   ]}
-   ```
-   章级条目写 `chapter`（≥1）+ `start_t`/`end_t` + `text`（本章摘要，镜头表显示在章标题下）；镜头级写 `shot`（或 start_t/end_t）+ `text` + 可选 `audio`。
-   `uv run cutlens notes import video_id notes.json -w ws` 固化入库。
-   **此后反复剪辑只查场记（画面+语音），永不重读视频/音频**——这是省成本的核心（用户明确要求）。
-3. **写计划** plan.json（依据 = 带场记的镜头表）：
-   ```json
-   {
-     "video": "video_id",
-     "intent": "用户的一句话意图",
-     "segments": [
-       {"start_t": 0.0, "end_t": 2.0, "reason": "为什么留这段", "transition_after": "素材id或省略"}
-     ]
-   }
-   ```
-   决策原则：按用户意图选段（看场记判断内容）；删重复候选段；转场从素材库挑；
-   每段写清 reason。改方案就改 plan 重 render，**不用重新理解视频**。
-4. **刀位微调（可选）**：`uv run cutlens polish plan.json -o plan2.json -w ws` →「剪点体检」
-   报告每刀挪一挪的对比，可落刀成抛光计划（本地零 token；结果是建议，结构段仍以人裁为准）。
-5. **出成片**：先预检再渲染（省掉失败重来的往返）：
-   - `uv run cutlens render plan.json -o final.mp4 -w ws --dry-run --json` → 看 `ok/errors/warnings/expected_duration/fps`（不写任何文件）；
-   - `uv run cutlens render plan.json -o final.mp4 -w ws [--json]` → 报告路径与时长。
-   需要 BGM：加 `--music bgm.mp3`（默认**叠加原声**：`--music-volume 0.5` 只调 BGM 轨、`--music-fade-in 1`、`--music-fade-out 1.5` 锚定成片结尾、`--music-start 0` 从音乐第几秒取；`--music-replace` 只用 BGM 替换原声；也可传 `asset import -k music` 的素材 id）。
-   帧率默认 `--fps auto`（跟主素材、≥23.976/24 不会被硬拉 30 重复帧顿挫），可显式 `--fps 24/30/N`；有 `--music` 时 `--snap-beats` **改吸配乐节拍**（自动扣 `--music-start` 偏移；先用 `music inspect` 拍格量化到成片帧格再吸，`low` 置信回退能量拍）；节拍全量用 `cutlens beats VIDEO --all`（默认只显示前 80 个）；机读用 `--json`（默认精简不含包络；要包络加 `--full`）；`--snap-beats`/`--snap-motion`/`--music-replace`/`--fps-compensate`/`--no-fps-compensate` 是纯开关不带值。
-   **配乐先分析**：`cutlens music inspect bgm.mp3 --json`（本地 DSP 0 token；参数可为音频/视频路径或素材 id）给 `bpm/bpm_conf(high|medium|low|none)/bpm_conf_score/grid_t(秒/拍)/bar_t/first_beat_t/beat_source(grid|energy_peaks)/grid_trusted/beats_t/energy_sections[{start,end,level,mean_dbfs}]/loudness{rms_dbfs,peak_dbfs,crest_db}/warnings`。`bpm_conf=low` 时 `beats_t` 自动回退能量拍并带 `LOW_BPM_CONFIDENCE`（相位漂移大带 `TEMPO_DRIFT`）——不要把低置信 BPM 当真值；文本默认只列前 16 拍（`--all` 全列）。
-   **帧补偿内置，别自写脚本重渲**：`--fps auto` 默认开启帧补偿（显式 `--fps N` 默认关以保旧行为，可用 `--fps-compensate/--no-fps-compensate` 覆盖）：按成片帧率给每段/转场/黑尾分配整数帧，编码用 `-frames:v N -t N/fps` 锁帧，剪点按累积帧格对齐（每刀请求→实剪偏差 ≤半帧且不随段数累积，单段时长误差 ≤1 帧）。渲染后只读 `<out>.cuts.json`（schema **v3**，只增不改）：`seams_out`（实际剪点）/`seams_planned`、`cuts[]`（`index/after_part/after_type/segment/requested_t/actual_t/delta_ms/nearest_beat_t/beat_err_ms/comp_fixed`）、`cut_stats`、`cuts_fixed`（补偿相对逐段独立取整改变的刀数）、`parts[].frames/requested_dur/actual_dur/delta_ms`、`frame_check`（ffprobe 逐 part 实测帧数）/`frame_mismatches`、`music_grid`。**`--dry-run --json` 的 `parts/seams_out/seams_planned/cuts/cuts_fixed/cut_stats/music_grid/beats_film/snaps` 与渲染后 cuts.json 逐项相等**，所以可用 dry-run 先看剪点偏差、免抽帧自测；`render --json` 摘要另给 `cuts_file/fps_compensate/cuts_fixed/cut_stats/music_bpm/music_conf`，文本/`format_dry_run` 打一行「剪点：N 刀 · 请求→实剪最大偏差 …ms · 帧补偿开/关（校正 M 处）· 配乐拍点误差最大 …ms」。
-   **加字幕（可选，按成片时间轴）**：`--subtitle subs.srt`（`.srt`，可重复，相对当前目录）或 plan 顶层 `"subtitles": "subs.srt"` / `{"file":"subs.srt","cues":[...],"style":{...}}` / `[{"start":0.4,"end":2.2,"text":"一句"}]`（相对 plan 目录），或 CLI 单句 `--subtitle-text "文案" --subtitle-start 0.4 --subtitle-end 2.2`（三个列表个数须一致，可重复）；样式 `--subtitle-font/--subtitle-size/--subtitle-color/--subtitle-outline-color/--subtitle-outline/--subtitle-shadow/--subtitle-position bottom|top|center/--subtitle-margin-v/--subtitle-margin-h/--subtitle-box`（`--subtitle-box` 纯开关只开不关）。cue 的 start/end 一律是**成片秒**（切段/转场/黑尾/BGM 之后，可跨切点连续显示），不是源时间（给的是源时间就错位）。默认白字黑描边、自动字号（横 4.5%/竖 5%×画高）与安全边距（底横 8%/竖 15%、左右 5%）、自动换行（横≤15 字/竖≤11 字，优先标点断行并均衡行长）。`--dry-run` 预检字幕告警（`SUBTITLE_TOO_FAST`>9 字/秒、`SUBTITLE_TOO_MANY_LINES`>2 行、`SUBTITLE_OVERLAP`、`SUBTITLE_OVERFLOW`、`SUBTITLE_FONT_FALLBACK`、`SUBTITLE_GLYPH_MISSING`、`SUBTITLE_OUT_OF_RANGE`/`SUBTITLE_CLAMPED`/`SUBTITLE_TOO_SHORT`），按告警改文案/时间/样式再出片；普通成片与 matte 透明单段直出都支持，出片后抽帧核验中文/描边/位置/不遮关键画面。
-5b. **任意物体抠蒙版（可选：只留某个物体、其余消失/换背景）**：
-   - 先 `uv run cutlens matte <视频/video_id> -w ws [--target "white flowers on the desk"] --json`（省略 `--target` 抠自动主体；**不要框选/给坐标**，直接写自然语言，英文更准，常见中文词自动转）。默认只下载 ISNet（约 88MB）；传 target 还会用 CLIPSeg 定位（约 545MB，CPU）+ ISNet 精修。可多个 `--target/-t`（并集保留）+ `--exclude/-x`（从结果减去，也可搭配自动主体）。
-   - 必须先 `read_image` 看返回的 `preview_path`（原图 | alpha 蒙版 | 棋盘格合成，最多 6 行：首/末/min/max 覆盖 + 均布帧）：确认选对物体、边缘/孔洞/是否漏帧；`warnings` 看 `LOW_COVERAGE`/`TARGET_EMPTY_FRAMES`/`TARGET_AMBIGUOUS`/`TARGET_PARTIAL_MISSING`/`EXCLUDE_NOT_FOUND` 等，`needs_review=true` 要复核，`match_count` 看多候选数量；要看逐帧闪烁用 `--preview-video`（生成 `preview.mp4`，JSON 返回 `preview_video_path`）。指定 target 定位失败会返回 `TARGET_NOT_FOUND`（不静默退回自动主体）→ 换更具体的英文描述再试，别硬编坐标。
-   - 出片：`cutlens matte <视频> -w ws --target "..." [-o out.mp4]`。默认其余变黑；`--background` 支持颜色/图片/视频路径（循环铺底）/`transparent`。合成期效果（不重算蒙版）：`--feather 4`（羽化 sigma px）、`--outline 3 --outline-color "#ffcc00"`（描边）、`--ranges "0.5-2.5"`（窗外恢复原片）、`--hide "1.2-1.6"`（窗口内隐藏目标显示背景；相对段起点秒，hide 优先）。透明通道只支持 `-o .mov`（ProRes 4444 alpha）或 `-o .webm`（VP9 alpha），且只能单段直出（无转场/fade_out/black_tail/BGM）；`.mp4` 会明确报 `OUTPUT_INVALID`。按需范围：`--start 2 --end 4` 只抠源视频该段（缓存按范围，`-o` 同范围复用）。`--mask-out mask.mp4` 另存蒙版。
-   - 或写进 plan 段：`"matte": "水果"` / `"matte": {"targets": ["花","相框"], "exclude": ["相框"], "background": "#000000", "feather": 4, "outline": {"width": 3, "color": "#ffcc00"}, "ranges": [[0.5,2.5]], "hide": [[1.2,1.6]]}`。`render` **只读缓存**：按目标规格+能覆盖该段的整段/按需范围缓存查找，缺蒙版会提前报错并给 `cutlens matte …` 重跑命令（`--dry-run` 也检查），不会在 render 里下载/推理。产物缓存 `ws/mattes/<matte_id>/{alpha.mp4,manifest.json,preview.jpg[,preview.mp4]}`，换背景/羽化/描边/时段/复剪都不重算。
-6. **过程可见**：`uv run cutlens view -w ws`（默认 http://127.0.0.1:8765），把 URL 给用户。
+- **读图工具是 `Read`（不是 `read_image`）**：读完拼图/单帧后，**立刻批量** `python -m cutlens read-log <路径1> <路径2> ... -w ws [--json]` 记账（本地 0 token）；不记的话 `scorecard`/`bill` 的读图数显示「未记录 read.image」。
+- **Windows 管道编码**：`cutlens ... --json | python ...` 直接管道可能按 GBK 编解码失败/乱码——设 `PYTHONUTF8=1`（或 `python -X utf8`），或先把 stdout 重定向到文件再用 `encoding="utf-8"` 读取；解析单行 JSON 前别打印额外内容。
+- **子进程入口**：用 `[sys.executable, "-m", "cutlens", ...]`（在仓库根或设 `PYTHONPATH=src`），不要依赖全局 bash 包装命令；也别用 `uv run cutlens`（Windows 上 `cutlens view` 占用 exe 时会报 os error 32）。
+- **`qc` 现在接受 `-w ws`**（与其它命令统一；qc 只读成片本身，`-w` 被接受但不读写工作区），旧版「qc 不收 -w」的报错已不存在。
 
-注意：向量/hash 只负责"像不像"的结构（分段/去重/切镜），**意思永远来自场记**；
-不要把相似度当内容理解用。
+## 后期特效、预览与重叠转场（第 10–11 / 15 批，渲染器原生）
 
-## 其他命令
+要把重叠转场或逐帧特效写进 plan 用 `render`，**不要自写合成器**（仍先给中文计划等用户确认 → lint/dry-run → render）。
 
-| 命令 | 用途 |
-|------|------|
-| `prep VIDEO... [--json] [--no-storyboard]` | **多源一条龙入库**：analyze→节拍→镜头表→章级故事板→音频导出（已入库自动跳过；单源失败不拖垮整批；`--json` 含每源 `storyboards` 路径） |
-| `shots VIDEO [--summary] [--json] [--no-storyboard] [--scene-threshold 0.2] [--stable] [--quiet]` | 镜头表/瘦身速览/紧凑 JSON（默认生成并缓存章级拼图；含 `scene_cuts_t`/每镜 `subcuts_t`/每镜 `sheet_cells` 区间/`rep_frame_path`/`dup_of_t`；`--summary` 头部快切点截前 10、章行给拼图+清单路径、镜行给拼图格区间+单帧名）；`--stable` 只加 `holds`（`index/start_t/end_t/duration/frames/rep_frame_t/rep_frame/rep_frame_path/mean_diff/max_diff/kind(still|slow)/saved_reads`）与 `stable{params,hold_count,hold_seconds,frames,saved_reads,saved_reads_estimated:true}`，不改默认切分/编号，默认输出无这些键 |
-| `sheet VIDEO [--chapters] [--cells 4\|8\|16] [--force] [--json] [--quiet]` · 联系表模式 `sheet VIDEO [--range START-END] [--fps F] [--cells 1..36] [-o out] [--json]` | 拼图故事板：多帧拼一张（烧时间码）；`--chapters` 按章批量出自适应故事板（4–12 格、按格数选网格、空位 END 卡、burst 合并+清晰度选帧+近似去重）；**给 `--fps` 或 `--range` 即联系表模式**：默认 4×4=16 格、格宽 ≥240px、烧源时间码、超 cells 自动降采样（`auto_downsampled/effective_fps/requested_fps`）、同名 `.json` 清单；`--json` 返回 `sheet/manifest/range/cells/cols/rows/cell/frames[{cell,t,frame_t,source}]/saved_reads(估算)/saved_reads_estimated` |
-| `music inspect SOURCE [--all] [--json]` | 配乐分析（本地 DSP 0 token；路径或素材 id）：BPM/置信(`high\|medium\|low\|none`)/拍格/首拍/能量段/响度/拍点；`low` 回退能量拍并带 `LOW_BPM_CONFIDENCE`，漂移大带 `TEMPO_DRIFT`；失败 `--json` 单行 `{ok:false,error:{code,message,hint}}` 且退出码 1 |
-| `matte VIDEO [--target "物体" / -t]... [--exclude "要抠掉" / -x]... [-o out] [--background 颜色\|图片\|视频\|transparent] [--transparent] [--feather N] [--outline W] [--outline-color C] [--ranges "0-2,4-6"] [--hide "1-2"] [--start S] [--end E] [--preview-video] [--mask-out FILE] [--model auto] [--device auto\|dml\|cpu] [--force] [--json] [--quiet]` | **任意物体抠蒙版**：省略 target=自动主体；自然语言 target（建议英文，可重复取并集）+ exclude（可重复，减去）；CLIPSeg 关键帧定位 + ISNet 精修，失败帧回退 CLIPSeg；缓存灰度 alpha 蒙版视频+manifest+最多 6 行三列预览拼图（原图/alpha/棋盘格）；`--preview-video` 另出棋盘格底动态预览；`-o` 合成只留目标、其余变背景（默认黑；颜色/图片/视频循环/透明 `.mov`/`.webm`）；`--feather/--outline/--ranges/--hide` 渲染期生效；`--start/--end` 按需范围；`--json` 一行结果（`matte_id/targets/exclude/coverage/warnings/needs_review/match_count/source_range/preview_video_path/mask_path/preview_path`），失败单行 `{ok:false,error:{code,message,hint,candidates?}}`；先装 `uv sync --extra matte` |
-| `read-log PATH... [--kind sheet\|frame\|other] [--json]` | **读图计量**：批量记录 read_image 读过的拼图/单帧（本地 0 token；供 `scorecard` 数真实读图数） |
-| `beats VIDEO [--all] [--json] [--full]` | 节拍表；`--json` 精简（不带包络）、`--full` 才带包络 |
-| `render PLAN.json [--dry-run] [--json] [--fps auto\|N] [--fps-compensate\|--no-fps-compensate] [--music BGM] [--snap-beats] [--music-replace] [--subtitle FILE]... [--subtitle-text T --subtitle-start S --subtitle-end E]... [--subtitle-font/size/color/outline-color/outline/shadow/position/margin-v/margin-h/box]` | 成片 / 预检（不写文件）/ 机读结果；段可带 `matte`（支持 targets/exclude/background/feather/outline/ranges/hide；只读缓存，缺蒙版提前报错并给重跑命令；透明背景仅单段直出 `.mov`/`.webm`）；字幕按成片秒烧录（SRT/内联/CLI 单句，样式可调；普通与透明成片都支持；`--json`/`cuts.json` 的 `subtitles` 含 `count/rendered/range/files/style/warnings`）；帧补偿见工作流 5（cuts v3、dry-run 同源、`--json` 摘要含 `cuts_file/cuts_fixed/cut_stats/music_bpm/music_conf`） |
-| `lint PLAN.json [--json] [--strict]` | 镜头规范校验（含 R7 `matte` 字段语法、R8 `subtitles` 语法与重叠 cue warn）；退出码 0 通过 / 3 不通过 / 1 读入失败 |
-| `scorecard [--json]` | 只读记分卡：R_est/R_pixel_est、读图计量（read-log 记账的拼图/单帧数）、analyze·render 耗时、抠像耗时台账（`timing.matte_*` / `matte` 段）、场记/章摘要覆盖 |
-| `bill [--json]` | 消耗账单 v2：同素材基线 + 视觉双口径（按张估/按像素估）+ 文本/ASR 分项（估算上界，非实测）；含本地抠像耗时台账（`matte` 段，0 token） |
-| `flow-check RENDERED [--plan P] [--json]` / `polish PLAN.json [-o out] [--json]` / `score PLAN.json [--json]` / `status [--json]` | 机读结果（`schema_version`）；flow-check 按 `--recipe`（默认 high-energy）判定，报告头显示评分配方，长对白/慢节奏被高燃阈值误判时会提示 `--recipe warm-story` 重评 |
-| `notes import VIDEO notes.json` | **场记固化**：第一遍理解写入（镜头级 `shot` + 章级 `chapter` 摘要 + `audio` 语音字段） |
-| `notes clear VIDEO` | 清场记（重新理解时用） |
-| `audio VIDEO` | 按镜头段导出音频（16kHz wav，ASR 用；无音轨则提示） |
-| `search VIDEO [QUERY] [--image P]` | 找帧（clip 后端才能文本搜） |
-| `polish PLAN.json [-o out]` | **剪点体检（挪刀看看）**：每刀挪一挪的对比+建议；`-o` 落刀成抛光计划（零 token，结果是建议，人可否决） |
-| `asset import PATH [-k transition\|effect\|overlay\|sticker\|music] [-t tags] [-r]` | 素材入库（剪映目录整体 -r 收编） |
-| `asset list / asset search [QUERY] [--image P] / asset rm ID` | 素材管理 |
-| `status` | 工作区概览（含下一步提示） |
+- **重叠转场**：`transition_after` 写对象 `{"overlap":0.6,"effect":"slide","direction":"left"}`（或 `{"overlap":0.6,"effect":{"type":"shrink_swap","params":{...}}}`）；内建 `dissolve`、`slide`（方向/接缝阴影/`motion_blur`）、`wipe`（方向/羽化）、`shrink_swap`（两画面缩成圆角小卡→互换→新画面放大；`min_scale/slot_span/arc/radius/rim_*/shadow_*/bg/vignette`）、`custom`。两段真实重叠、总时长净缩短；旧字符串素材 id 仍是独立插片、不缩短时长。
+- **段内逐帧特效**：每段 `effects` 列表 `[{"type":"mask_focus","start_t":0,"end_t":1.2,"params":{...}}]`（时间相对该段源入点秒，省略 end_t=段尾，不改时长，多效果按序叠加）。`start_t/end_t` 相对段源入点，段局部帧含头/尾重叠帧（`head+main+tail` 连续）；**第 11 批起可与相邻重叠共存**：重叠窗内 A 尾/B 头先套各自段 `effects` 再进转场合成。`mask_focus`：`shape=circle|ellipse|rect|rounded_rect|heart|text|image`；`width/height` 画布比例、`center` 归一化、`keyframes:[{t,width?,height?,center?,scale?}]`、`keyframe_mode`（别名 `keyframe_easing`：`per_segment` 默认旧行为 / `global` 整段只应用一次 easing / `continuous` 逐通道 PCHIP C1 连续；`continuous` 忽略 easing、重复 t 后者覆盖）、`outside_opacity`（默认 .35，越低越暗）/`outside_color`、`halo_*` 光晕、`rim_*` 内描边、`feather/fade_in/fade_out/pulse/invert/strength`；文字给 `text`（可选 `font/font_size`），图片给 `image`（相对 plan 目录）。
+- **`planar_replace`（第 15 批，段内；含 M27 扁平 quad 兼容与自动色键新默认）**：把海报/封面图透视贴到移动/倾斜的四角四边形区域。`{"type":"planar_replace","start_t":0,"end_t":2,"params":{"image":"poster.png","track":"track.json"}}`；省略 `track` 走自动色键跟踪（默认 `key_color=#008000`、`hue_range=45`、`min_saturation=0.25`、`min_value=0.25`、`min_area_fraction=0.001`、`smooth_window=5`；真实绿板 `#6b8155`/`#6f8456` 默认即检出；最大连通域面积须 ≥ `max(4px, min_area_fraction × 帧面积)`，否则该帧视为未检出→按缺失帧插值/透传）。track JSON：`{"quads":{"<帧号>":[[x,y]×4]}}` 或扁平写法 `{"quads":{"<帧号>":[x1,y1,x2,y2,x3,y3,x4,y4]}}`（两种等价，list/tuple/numpy 均可），四点须构成**凸四边形**（长度/类型/非有限/凹陷/自交/三点共线在 lint R9、dry-run 与 hook 即报中文错；任意循环/顺逆顺序会归一化为 TL→TR→BR→BL）；帧号 = 效果局部帧号 + `frame_offset`，缺失帧原样透传。贴图参数：`expand`（绕质心缩放）、`feather`（≥1 像素；<1 按最小边长比例）、`background`（缺省透明 / `#RRGGBB` / `[top,bottom]` 上下渐变）、`fit`（`contain/cover/stretch`）、`padding`、`image_offset`；RGBA 透明度保留。自动跟踪是纯 numpy 色键+凸包（非 ML），光照/遮挡/同色干扰会漂；资源/quad 在 lint R9 与 dry-run 先校验。完整参数见 `references/commands.md`。
+- **特效预览 `preview`（第 15 批）**：`preview plan.json --segment N [--frames 48,300] [--count 6] [--sheet out.jpg] [--json]` 只解码所选源帧、按正式渲染同一画布/帧率/回调 ctx 执行该段 effects（含 custom 插件与 planar_replace 自动跟踪预扫；track JSON 同样接受 4×[x,y] 与扁平 8 数字两种 quad，自动跟踪用新默认阈值+`min_area_fraction`），写出带标签拼图（默认 `<计划目录>/<plan>_seg<N>_preview.jpg`），**不编码视频、不留 plan 快照**；`--frames` 是所选段源视频的 0 基帧号（须在段源帧范围内），省略按 `--count` 均匀采样。出片前先用 preview 目检特效，不要整片重渲。
+- **自定义插件 `custom`**：`params.module` 为相对计划目录的 `.py`（或已安装模块名）、`params.callable`（默认 `apply`）+ 任意参数；转场回调 `fn(out_frame,in_frame,u,ctx)`、段内 `fn(frame,t,u,ctx)`，返回 numpy uint8 RGB 同尺寸帧。**渲染执行本地 Python，只运行可信计划**；dry-run/lint 仅浅校验模块/callable/字体图片存在，不执行逐帧回调。
+- **吸附通用化（第 11 批）**：`--snap-beats`/`--snap-motion` 可与重叠/effects 同用——先按旧逻辑吸附改段边界（含首尾联动/越界放弃），再用吸附后时长规划；吸附后若重叠约束非法（重叠≥主区间、不足 1 帧等）报中文 `PlanError`（dry-run 进 `ok:false, errors[]`），不静默。
+- **同源校验**：`lint` R9 查规格/越界/互斥/插件与 planar_replace 资源（图片/track JSON/凸四边形）；`render --dry-run --json` 与实渲 cuts.json 的 `parts/overlaps/effects/seams_*/cuts/cut_stats` 逐项相等（`overlaps[]` 成片起止/帧数/A 尾源起点/B 头源起点；`effects[]` 段内/成片时间与帧区间，`frame_range` 相对段局部帧含头/尾重叠帧）；`render --dry-run` 另给 `qc_preflight{internal_cuts,soft_seams,warnings}`，实渲 cuts.json 增 `internal_cuts[]`；改后验收先 `qc out.mp4 --json [--range]`（可加 `-w ws`；`qc --expected-edl <out>.cuts.json` 直接读 render cuts，内部剪点按命中/忽略核对不算错）。
+- **仍不可组合**（明确 `PlanError`/R9）：重叠或 effects × matte（同段 effects 与 matte 互斥）；matte 段不参与相邻重叠；透明导出 × 重叠/effects。完整参数表/插件示例见 `references/commands.md`，踩坑见 `pitfalls.md`，实测见 README 第 7–8 节。
 
-## 约定与坑
+## 工作流
 
-- **机读约定**：`--json` 的 stdout **只有一行 JSON**（带 `schema_version`），提示/错误走 stderr；退出码 0 成功 / 1 失败 / 2 用法错误 / 3 `lint` 不通过（`--strict` 下 warn 也算）。长表先 `--summary`，别把整表/全量包络反复贴进上下文。
+1. **入库**：单条 `python -m cutlens analyze 视频.mp4 -w ws --fps 1`；多源用 `prep a.mp4 b.mp4 -w ws --json`（一次 analyze+节拍+镜头表+故事板+音频导出）。记下 `video_id`。
+2. **第一遍理解（唯一一次语义理解，画面 + 语音）**：
+   - 画面：`python -m cutlens shots <vid> -w ws --summary`（只用摘要，不读长文）。逐章读图（Kimi Code 用 `Read` 工具；其它环境是 `read_image`）读章级故事板；只有小字/字幕/表情/眨眼/贺卡文字/分屏/刀口细节才回单帧（摘要给 `frame_xxxxxx.jpg` 名和头部帧目录，或 `--json` 的 `rep_frame_path`）。长静止/照片流加 `--stable`（hold 只读代表帧；`saved_reads` 是估算、会标出）。长被并段用 `sheet <vid> --range START-END --fps F -w ws`，别逐秒抓帧/自制联系表。**每读完一批图立刻** `python -m cutlens read-log <读过的图路径...> -w ws` 记账（Kimi Code 不自动记 `read.image`）。
+   - 语音：先 `python -m cutlens speech <视频> -w ws --json`（本地 DSP 语音活动检测，0 token、不依赖 ASR：给源视频秒的 `speech_segments/silence_segments`，可定位口播/停顿/切口；纯能量法分不清人声与音乐/噪声，要文字仍需转写）。`python -m cutlens audio <vid> -w ws` 按镜头导 16kHz wav → 本地回退 `python -m cutlens transcribe <vid> -w ws --json`（可选 `--model/--language/--start/--end/--allow-download/--json/--fields`；**默认严格离线只读本地模型、不联网**；缺 faster-whisper 或本地模型返回 `ASR_UNAVAILABLE` 时**跳过语音转写、`notes.audio` 留空**，继续画面+场记，不阻塞剪辑；需要联网下载须显式 `--allow-download`。`cues` 为源视频秒；输出后用 `notes import` 写 `audio`）。
+   - 固化：把画面理解 + 语音写场记 JSON（镜头级 `shot`+`text`+可选 `audio`，章级 `chapter`+`start_t/end_t`+`text`）→ `python -m cutlens notes import <vid> notes.json -w ws --json`。多个视频一次导入用 `notes import --manifest m.json --json`（`m.json` 为数组或 `{"items":[{"video":"…","file":"…"}]}`，file 相对清单目录）。
+   - 以后反复剪辑只查场记：`notes show <vid> --json` / `notes list --json` / `notes clear <vid> --json`；**不要重读视频/音频**。
+3. **写计划并等用户批准**：先写 `plan.json`（`video/intent/segments`；每段 `start_t/end_t/reason/transition_after`，需要重叠转场把 `transition_after` 写成对象、需要段内逐帧特效加 `effects`（见上节）；按片型选 `style`：`full_clip`=整段保留原片、`long_take`（别名 `story`）=叙事长镜头保留长镜头+少量精剪，二者都只抑制 R1/R2/R3 节奏建议、仍校验 R4–R9；默认 `standard`），然后把上面的中文计划（每段理由、源时间、总时长、转场/特效）发给用户；等用户改完确认。改完稿先 `plan diff plan.json -w ws --json`（默认 `--against last`，也可给快照 id/前缀）：diff 未提及的段（`unchanged_indexes`）视为未变、禁止重读其 shots/notes/故事板/单帧，只读 `added/modified/removed/global` 与 `film.affected_range`；首次无快照先 `plan snapshot plan.json -w ws`（或下面的 dry-run 成功自动留）。
+   - 写完/改完计划、`render` 前先查重复画面：`repeats --plan plan.json -w ws --json --fields candidates.index,candidates.out_start_t,candidates.out_end_t,candidates.segment,candidates.video_id,candidates.src_start_t,candidates.src_end_t,candidates.left.crosses_segments,candidates.confidence,candidates.kind,candidates.static,candidates.frames,candidates.evidence_score,source_overlaps,stats`（本地 0 token，全量逐帧帧对帧对比成片帧流，plan 候选带 `left_segment/right_segment/within_segment/cross_segment`，只关心跨段重用加 `--only-cross-segment`（同段候选只计数不占名额、`source_overlaps` 仍单独报告）；**无固定 10 帧窗口**：逐帧 ≥`--frame-threshold` 连续命中段（任意长度，低于阈值即断裂不合并）按 `frames ≥ --min-frames`（默认 2，可设 1 看单帧）与均值 ≥`--threshold` 筛候选，按 `evidence_score` 排序、聚类去重、`--max-candidates` 截断；`--window` 是 `--min-frames` 的已弃用兼容别名）。**只看候选**（`confidence/min/mean/coverage/evidence_score/frames/hit_frames/all_hit/exact/kind/static/needs_llm_review/left/right` 与 `stats`（`frames/lags/comparisons/runs_total/runs_considered/candidates/clusters_merged/truncated/min_frames/elapsed_s`）/`source_overlaps`；plan 候选不含 `left_idx/right_idx/left_start_t/left_end_t/right_start_t/right_end_t`，别照抄单视频字段）；默认不报单帧巧合/转场/黑屏。确需看图时才加 `--sheet` 生成 ≤5 候选联系表 `<ws>/sheets/repeats_plan_*.jpg`（无候选不写图），不要重读全片/重看全片故事板。候选只代表画面向量相似、**不自动删**，非语义判定、是给大模型/人最终判断的提示（`needs_llm_review:true`）——是否故意重复由大模型/人看图决定；`static=true`（段内低动量）更要人确认。
+4. **预检并出成片（仅用户已同意）**：
+   - 出片前确认 `repeats --plan plan.json -w ws --json`（计划刚改或尚未跑时先跑；全量逐帧无固定窗口、默认只报 ≥2 帧连续命中段，只看候选/必要时联系表）。
+   - `lint plan.json --json`；整段保留原片用 `lint plan.json --style full_clip --summary --json`，叙事长镜头用 `lint plan.json --style long_take --summary --json`（别名 `story`，压缩输出，只看计数/错误）。`long_take`/`full_clip` 只把节奏建议 R1/R2/R3 放进 `suppressed`（可追溯），转场/理由/抠像/字幕/特效等 R4–R9 正确性仍校验，`--strict` 不把被抑制项算失败。
+   - 有段内特效时先目检：`preview plan.json -w ws --segment N [--frames 48,300] --sheet pre.jpg --json`（只解码所选源帧执行 effects + 写标签拼图，不编码视频、不留快照；planar_replace/自定义插件与正式渲染同一回调 ctx），别整片重渲试错。
+   - `render plan.json -o out.mp4 -w ws --dry-run --json` 先看 `ok/errors/warnings/expected_duration/fps/cuts` 与 `qc_preflight`（`internal_cuts` 内部源剪点 / `soft_seams` 疑似软接缝，视觉差 <0.08 提示成片可能检不出硬切；**不写出片/片段**；成功后仅在工作区 `<ws>/plans/` 留 plan 快照，`plan_snapshot`/文本给 rev；大 JSON 可加 `--fields ok,errors,warnings,expected_duration,qc_preflight`）。
+   - `render plan.json -o out.mp4 -w ws --json` 出成片（成功后同样自动留快照，同内容幂等；快照写失败仅 stderr 警告不影响出片）；`--fps auto` 默认开帧补偿，每刀/每段实测偏差写 `<out>.cuts.json`（schema v3：`cuts[]/cut_stats/parts[]/frame_check/seams_out/music_grid`，第 10 批增 `overlaps[]/effects[]`，与 dry-run 逐项相等），**不要自写帧补偿脚本重渲、也不要自写重叠转场/逐帧特效合成器**。BGM 加 `--music bgm.mp3 --snap-beats`（第 11 批起可与重叠/effects 同用），配乐先 `music inspect bgm.mp3 --json`；**第 12 批**：`--music-volume auto`（实测 LUFS：叠加比原声低 8 LU / replace 对齐 -16 LUFS / 无音轨回退并记录）、`--music-duck`（auto 默认开、数值默认关；原声 sidechain 压低 BGM，replace 自动跳过）、`--music-duck-db`（默认 8，0..30）；默认 0.5 无 duck 旧行为不变；`--dry-run --json` 给 `music_audio` 等估算字段。字幕/抠像细节读 `references/matte-subtitles.md`，配乐来源读 `references/cc0-music.md`。
+5. **重复剪辑（增量复检）**：
+   - 用户只改中间/前面某段时：改完先 `plan diff plan.json -w ws --json --fields summary,counts.modified,unchanged_indexes,modified.changes.field`；diff 未提及的段视为未变、禁止重读其 `shots`/`notes`/故事板/单帧，只读 delta 点名的段。只读这些段的 `notes show <vid> --json` 内容；需要视觉确认只用 `shots --summary`/`sheet <vid> --range A-B`/`rep_frame_path` 看局部，不动无关段。
+   - 改完计划后、再出片前补跑 `repeats --plan plan.json -w ws --json`（只看候选；需要看候选画面时才 `--sheet`）；`source_overlaps` 为同源区间复用（短于 `min_frames` 也能发现），`candidates` 为成片帧流上的跨段连续命中段（默认 `--min-frames 2`；`--min-frames 1` 可看单帧），二者都是给大模型/人判断的提示，不自动删。
+   - 改完只重算受影响段与相邻接缝：`render --dry-run --json`（数值；不写出片、成功后留快照）→ `render` → `qc out.mp4 --range START-END --json`（覆盖成片时间范围）。需要核对 EDL 时 `qc out.mp4 --expected-edl out.mp4.cuts.json --json`（自动识别 `overlap`/`transition`/`black` 与片尾 `fade_out` 非硬切窗口并跳过对应尖峰/边界；仅统计真实硬切加 `--only-hard-cuts`）。**不要重看尾部等未改段，不读整片 QC 图**。
+   - QC 报异常时才用 `qc out.mp4 --range … --sheet-out qc_anomaly.jpg --json` 看异常格；或用 `sheet --range` 看变更接缝；`flow-check` 会按 cuts.json 的 parts 跳过跨重叠 A1 比较（无 cuts.json 退回旧逻辑）。
+6. **过程可见**：`python -m cutlens view -w ws`（默认 http://127.0.0.1:8765）；给用户 URL。汇报成片给：输出路径、时长、每段剪辑理由（从计划取）。
 
-- **embedder**：默认 `hash` 离线（去重/聚类/以图搜够用）；文本搜画面/素材需 `clip` 后端
-  （`uv sync --extra clip`）并用 `--embedder clip` 重新入库。
-- **抽帧时间码**：ffmpeg fps 滤镜用 `round=up`（新工作区在 meta 打标）；旧工作区读取时按帧间隔补半周期（不重抽也对齐真实像素）。
-- **账口径**：`bill`/`scorecard` 的视觉成本同时给「按张估」与「按像素估（拼图像素/单帧像素×800）」两口径，均未标定；真实视觉计费与实测台账 R_meas 仍需 usage 实测。验收试剪用 `read-log` 记实际读图数（拼图 vs 单帧）。
-- **快切点**：仅作候选刀位参考，不进自动吸附。
-- **抠蒙版（matte）**：没有框选/坐标/画笔；目标是自然语言（CLIPSeg 只按英文训练，中文常见词自动转，生僻词直接写英文）。`matte` 默认输出缓存+预览，不改变原视频；`-o` 只是「一段 plan(matte) → render」的糖。`matte --json` 失败也 stdout 一行 JSON（`error.code` 如 `TARGET_NOT_FOUND`/`SOURCE_NOT_FOUND`/`MODEL_DOWNLOAD_FAILED`/`PARAM_INVALID`/`OUTPUT_INVALID`/`BACKGROUND_INVALID`/`PREVIEW_VIDEO_FAILED`），退出码 1；定位不到 target 绝不静默改用自动主体（多目标个别找不到是 `TARGET_PARTIAL_MISSING` 警告）。`warnings` 非空时 `needs_review=true`；`match_count` 多候选数量。`--feather/--outline/--ranges/--hide/--background` 是渲染期效果，不重算蒙版；透明导出只 `.mov`（ProRes 4444 alpha）或 `.webm`（VP9 alpha，ffmpeg 解码要 `-c:v libvpx-vp9` 才读出 alpha），只支持单段；WebM/MOV 输出无 alpha 的 `.mp4` 会报错。`bill`/`scorecard` 不把本地抠像算成 token（本地 0 token），但 `matte` 段/`scorecard.timing.matte_*` 记耗时/帧数/模型/设备（`matte_seconds` 扫缓存清单 `elapsed_s` 求和，缓存命中与渲染复用不计；老清单没说 elapsed 记 0）。模型缓存 `~/.cache/cutlens/models/`（`CUTLENS_MODEL_DIR`/`CUTLENS_MODEL_ENDPOINT` 可改；权重不入仓库）。
-- **字幕（subtitles）**：只烧录进画面，不产出外挂/软字幕轨；外挂仅 `.srt`（UTF-8/UTF-16/GB18030 自动识别），`.ass` 报 `SUBTITLE_FORMAT_UNSUPPORTED`（样式用 `subtitles.style`）；字段：`font/size/color/outline(stroke)/outline_color/shadow/shadow_color/shadow_opacity/position/margin_v/margin_h/line_height/box/box_color/box_opacity/bold`（`italic` 不支持）。`font` 默认找本机中文字体；未知/缺失字体会回退默认并给 `SUBTITLE_FONT_FALLBACK`，缺字自动换更全字体、仍缺给 `SUBTITLE_GLYPH_MISSING`（所以**不要忽略这些告警直接交片**，换字体或改文案）。`--json` 的 `subtitles.range` 是渲染时间范围，`cuts.json.subtitles.cues` 有逐条起止/行数/文本。错码：`SUBTITLE_NOT_FOUND/PARSE_FAILED/FORMAT_UNSUPPORTED/ENCODING_INVALID/EMPTY/TOO_MANY/INVALID/STYLE_INVALID/FONT_NOT_FOUND/BURN_FAILED`；字幕配置坏在编码前失败，不会写坏成片。不配置字幕时渲染行为与旧版一致。未支持：ASS 透传、逐字动效/花字、从场记/ASR 自动生成 SRT。
-- **成本优化新工具（第 8 批）**：① **先本地后读图**：BGM 先 `music inspect`（省 webfetch/手算 BPM）；② **卡点别自写帧补偿**：`render --fps auto` 自带累积帧格补偿，渲染后读 `cuts.json` v3 的 `cuts[]/cut_stats/frame_check` 即可验收（`--dry-run --json` 同源可先看偏差与拍点误差）；`cuts_fixed` 是补偿相对逐段独立取整改变的刀数，`parts[].frames` 是计划帧数、`frame_check[].actual` 是 ffprobe 实测帧数（差 >1 帧会发 `render.frame_mismatch` 警告）；透明单段直出不锁帧（`fps_compensate=false`）。③ **hold 阈值宁严勿宽**：`--stable` 的 `max_diff=0.03/min_sec=3.0`；音轨 50ms 窗 RMS > -42dBFS 且 1s 内 dB 标准差 ≥2.5dB 视为语音样起伏 → 断链（固定机位口播不并；无音轨时 `audio_checked=false`）；参数在 `stable.params` 可追溯。④ **联系表**：`sheet --fps/--range` 默认 16 格（`cells` 1–36）、长段自动降采样并保留 `requested_fps`、末格贴片尾时 `frame_t` 记实际抓帧时刻（≤duration）；`--range` 与 `--start/--end`、`--chapters` 互斥。⑤ **估算≠实测**：`saved_reads`（hold/联系表）、`cuts_fixed`、`bill/scorecard` 是估算（文档/字段标估算）；`frame_check`、`delta_ms`、`beat_err_ms`、输出 duration/fps 是实测；汇报时别混。⑥ 真实素材对照（独库 243s）：`shots --stable` 12 hold/估算省读 39 张、`--summary` 2,138 字符（完整 6,245）；`sheet --range 54-243` 自动降为 16 格 0.079fps、3.9s；真实 1080p 渲染 5 part 实测帧数全等于计划、4 刀最大偏差 15.3ms、配乐吸附末刀误差 -2.5ms；5 首真实 BGM 中 2 首 medium、3 首 low 自动回退能量拍。
-- **剪映等专有特效模板**不解析，让用户先导出成视频/图片再 `asset import`。
-- ffmpeg 9 移除了 `-vsync`（用 `-fps_mode`）；内部已绕开，改代码别写回。
-- PowerShell 探测本地服务用 `curl.exe --noproxy "*"`。
-- 汇报成片时给：输出路径、时长、每段剪辑理由（从计划里取），让用户能对上。
+## 输出预算与大输出读取（第 13 批；输出纪律）
 
-## 汇报格式
+- 全局 stdout 预算默认 **6000 字符**（`CUTLENS_OUTPUT_BUDGET` 可调，`0` 关闭）；任意位置可加 `--max-output N`（含 `--max-output=N`）或 `--no-output-budget`（不带值开关，覆盖 env；跟布尔词或 `=值` 报用法错退出 2）。未超限 stdout 逐字节不变、退出码不变；`-h/--help/--version` 与 `view` 不捕获。
+- 超限时完整输出落盘：`CUTLENS_OUTPUT_DIR` > 显式 `-w` → `<ws>/outputs` > 无 `-w` → `~/.cache/cutlens/outputs`；文件名含时间/命令/内容 hash。stdout 变成单行 JSON 回执（`schema_version`/`ok` 在前 + 小标量摘要 + `output_budget{limit_chars,actual_chars,spilled,full_output,command,...}` + `hint`）或文本 head/tail+省略+路径。`--fields` 效果保留；落盘失败 stderr 警告并安全降级为内联截断。
+- **纪律**：拿到回执后，用 `result show <full_output> ...` 只取需要的字段/行，**禁止直接 cat/整篇读回落盘文件**；先尽量用 `--summary`/`--fields` 避免超限。JSON 默认给结构摘要，再按需（`--fields` 字段/`--path` 路径须存在于该落盘 JSON，否则 `RESULT_ARGS` 退出 2）：
+  - `result show "<file>" --fields workspace,video_count --json`（以 `status --json` 落盘为例；字段投影，支持点路径/列表逐元素）
+  - `result show "<file>" --path videos --limit 5 --offset 0 --json`（同上，取 `videos` 子树并切片）
+  - 文本：`result show "<file>.txt" --head 40` / `--tail 20` / `--lines 10-30` / `--grep "候选" --limit 20`
+  - `result list [-w ws] [--json]` 列出已落盘输出（无 `-w` 列 `~/.cache/cutlens/outputs`；`-w` 列工作区 `outputs/` 与 `.cutlens/outputs/`；`CUTLENS_OUTPUT_DIR` 优先）
+- `result` 自身输出也受预算约束（大结果会再次落盘并回执）。错误码 `RESULT_NOT_FOUND`/`RESULT_INVALID`（退出 1）、`RESULT_ARGS`（退出 2，含路径/下标/字段非法、JSON 用了文本模式或文本用了 `--fields/--path` 等）。
 
-决策汇报用时间码 + 理由，例如：`0~2s 保留（开场），2~3s 删除（与开头重复），4~5s 保留，
-中间插入闪光转场` → `成片 final.mp4 4.0s`。
+## 常用命令速查
+
+| 场景 | 命令 |
+|---|---|
+| 多源入库 | `prep VIDEO... -w ws [--json] [--no-storyboard]` |
+| 镜头表 | `shots VID... [--json] [--summary] [--stable] [--all] [--no-storyboard] [-w ws]`（可一次传多个 video_id 或 `--all`，返回批量 `results`，避免循环启进程） |
+| 场记 | `notes import VID FILE [--json]` · `notes import --manifest M.json [--json]` · `notes list [VID] [--json]` · `notes show VID [--json]` · `notes clear VID [--json]` |
+| 联系表 | `sheet VID --range START-END [--fps F] [--cells 1..36] [-o out] [--json]`（不给 `--fps/--range` 走旧单张/章节模式） |
+| 配乐 | `music inspect FILE_OR_ASSET [--all] [--json]`（低置信自动回退能量拍并告警） |
+| 规范检查 | `lint PLAN.json [--style standard\|long_take\|story\|full_clip] [--summary] [--json] [--strict]`（退出码 0/3/1；`long_take`/`story` 长镜头叙事、`full_clip` 整段保留，均只抑制 R1/R2/R3） |
+| 计划快照/增量 | `plan snapshot PLAN.json [--json]` · `plan diff PLAN.json [--against last\|快照id/前缀] [--json] [--summary] [--fields F]` · `plan snapshots [--json]`（改完先 diff，未变段不重读） |
+| 重复扫描 | `repeats [VIDEO] [-w ws] [--plan PLAN] [--min-frames 2] [--window N(已弃用别名)] [--frame-threshold 0.95] [--threshold 0.985] [--min-gap 1.0] [--max-candidates 10] [--only-cross-segment] [--sheet] [--json] [--fields F] [--quiet]`（本地 0 token，全量逐帧帧对帧对比全片、无固定 10 帧窗口；逐帧 ≥frame-threshold 形成任意长度连续命中段、低于阈值即断裂；默认 `--min-frames 2` 排除单帧巧合；`frames≥--min-frames` 且均值 ≥`--threshold` 且 `lag_s≥--min-gap` 才列候选，按 `evidence_score` 排序/聚类去重/截断；第 15 批 plan 候选带 `left_segment/right_segment/within_segment/cross_segment`，`--only-cross-segment`（仅 `--plan`）只报跨段、同段只计数不占名额、`source_overlaps` 仍单列；写完/改完 plan、render 前查；只看候选+必要时联系表，不自动删、非语义判定，由大模型/人最终判断） |
+| 输出预算/读取 | 任意命令全局 `--max-output N`（0=关闭）/`--no-output-budget`；`result show PATH [--fields F] [--path a.b] [--limit N] [--offset N] [--json] [--head N\|--tail N\|--lines A-B\|--grep TEXT]` · `result list [-w ws] [--json]`（默认 6000 字符超限落盘+回执；用 result 选择性读，不 cat 整文件） |
+| 特效预览 | `preview PLAN.json -w ws --segment N [--frames 48,300] [--count 6] [--sheet out.jpg] [--json] [--fields F]`（只解码所选源帧执行该段 effects，写带标签拼图，不编码视频/不留快照；`--frames` 是所选段源视频 0 基帧号；同步场景见 plan 段 `effects`） |
+| 渲染 | `render PLAN.json -o out.mp4 -w ws [--dry-run] [--json] [--fields F] [--music BGM] [--music-volume auto\|N] [--music-replace] [--music-duck/--no-music-duck] [--music-duck-db DB] [--snap-beats] [--snap-motion] [--fps auto\|N] [--fps-compensate/--no-fps-compensate]`（dry-run 不写出片；给 `qc_preflight`；成功留 plan 快照；段内 effects 支持 `mask_focus`/`planar_replace`/`custom`；`music-volume auto`/duck 见 `references/commands.md`） |
+| 成片体检 | `qc OUT.mp4 [-w ws] [--expected-edl EDL.json] [--expect-duration S] [--expect-cuts "t1,t2"] [--only-hard-cuts] [--range START-END] [--sheet-out PATH] [--json] [--fields F]`（默认零图紧凑；有 error 退出 3；现在接受 `-w`；`--expected-edl` 可传 render 的 `<out>.cuts.json`，自动忽略非硬切窗口并把 `internal_cuts` 按内部命中/忽略核对；`--only-hard-cuts` 只留真实硬切） |
+| 语音活动 | `speech VIDEO [-w ws] [--window 0.02] [--min-speech 0.2] [--min-silence 0.3] [--threshold-db -28] [--sr 16000] [--json] [--fields F]`（本地 DSP，0 token、不依赖 ASR；返回源视频秒的语音段/静音段与响度；纯能量法分不清人声/音乐，要文字用 transcribe/notes） |
+| 本地转写 | `transcribe VIDEO [--model] [--language] [--start S] [--end E] [--allow-download] [--json] [--fields F]`（默认离线只读本地 faster-whisper 模型；`ASR_UNAVAILABLE` 时跳过语音、audio 留空） |
+| 读图记账/账单 | `read-log PATH... [--kind sheet\|frame\|other] [-w ws] [--json]`；`bill [--json]` / `scorecard [--json]` 含 `reads`（未记录时明确「0 不代表真没读图」并给 `read_log_command`） |
+| 抠像/字幕 | 见 `references/matte-subtitles.md`（matte 支持视频或图片：`matte photo.jpg -w ws -t "person" -o cutout.png` 直接出 RGBA PNG） |
+| 其他（flow-check/polish/score/scorecard/bill/asset/read-log/search/view/status） | 见 `references/commands.md`（`search`/`asset list`/`asset search` 也有 `--json`；`flow-check` 按 cuts.json 跳过跨重叠 A1） |
+
+`--json` 的 stdout 只有一行 JSON（失败也给结构化 JSON，错误响应体不投影）；退出码 0 成功 / 1 失败 / 2 用法错误（含 `--fields` 的 `FIELDS_INVALID`、`repeats` 的 `REPEATS_ARGS`、`result` 的 `RESULT_ARGS`） / 3 lint 或 qc 有 error；全局输出预算落盘/回执与落盘失败降级都不改变原命令退出码。`--summary` 是省上下文首选；第 11 批起所有带 `--json` 的命令可加 `--fields "a,b.c,d.e.f"` 只留所需字段（逗号分隔+点路径，list 逐元素投影，始终保留 `schema_version`/`ok`；无 `--fields` 输出不变；非 `--json` 忽略；字段不存在/语法错报单行 `FIELDS_INVALID` 退出 2）。第 13 批起默认 6000 字符全局输出预算：超限会把完整输出落盘、stdout 换成回执（JSON 的 `output_budget.full_output` 给路径），再用 `result show` 只取需要的字段/行（见「输出预算与大输出读取」）。常用：`shots <vid> --summary --json --fields video_id,shots.index,shots.start_t,shots.end_t`、`render plan.json --dry-run --json --fields expected_duration,segments.start_t,segments.end_t`、`plan diff plan.json --json --fields summary,counts.modified,unchanged_indexes,modified.changes.field`、`repeats --plan plan.json -w ws --json --fields candidates.index,candidates.out_start_t,candidates.out_end_t,candidates.segment,candidates.video_id,candidates.src_start_t,candidates.src_end_t,candidates.left.crosses_segments,candidates.confidence,candidates.kind,candidates.static,candidates.frames,candidates.evidence_score,source_overlaps,stats`。
+
+## 约定与坑（详见 references/pitfalls.md）
+
+- 向量/hash 只管「像不像、哪里变了」；**语义永远来自场记**，别拿相似度当内容理解。
+- 未改段不重算视觉，数值重算才算增量复检；`saved_reads`、`bill/scorecard` 是估算，`frame_check/delta_ms/beat_err_ms/qc 的时长与硬切` 是实测，汇报别混。
+- `--style full_clip`（整段保留原片）与 `--style long_take`（别名 `story`，叙事长镜头档：保留长镜头/少量精剪）都只抑制节奏规则 R1/R2/R3（被抑制项进 `suppressed` 可追溯，如 15s 整段保留被配方判「拖」）；R4–R9 仍生效，不要用它绕过真正的错误。
+- `qc` 的 `--range` 只限制视觉检查（硬切/黑场/期望剪点）；时长与音频仍按全片汇总；中段黑场是 warn，期望时长/剪点不符是 error。`qc` 现在接受 `-w ws`（与其它命令统一；qc 只读成片本身，不读写工作区）。`qc --expected-edl out.mp4.cuts.json` 兼容 render 的完整 cuts.json：取 `cuts[].actual_t`，自动识别 `overlap`/`transition`/`black` 与片尾 `fade_out` 非硬切窗口并排除对应尖峰与边界（`fade_out` 左开不吞末段起点真实硬切）；**第 15 批 `internal_cuts`**（render 从工作区源片快切点映射到成片时间，`{segment,out_t,source_t}`）按内部剪点核对：命中记 `cuts.internal_matched`（列表）并计入顶层 `internal_matched`，未命中记 `cuts.internal_ignored`/顶层 `internal_ignored`（不算 UNEXPECTED_CUT、缺失不报错，只作参考；EDL 里对象缺 `out_t`/非法秒数仍报 `QC_EDL_INVALID`）；`--only-hard-cuts`（纯开关）让 `cuts.spikes/detected` 也只留真实硬切并排除黑场边界，`ignored/ignored_spikes/skipped` 可追溯、`check.detected` 为有效硬切数；对象缺 `actual_t` 报 `QC_EDL_INVALID`，无 `parts` 时不做窗口过滤。dry-run 的 `qc_preflight.soft_seams` 只探测硬接缝两侧单帧（64×36 灰度差 <0.08 标 soft），跳过重叠/转场/黑尾隔开的接缝，探测失败只给 warning 不阻断。
+- `plan diff` 的成片时间/受影响范围是计划级估算（按请求秒、overlap 扣减、black_tail；未计帧格取整/吸附），实际以 `render --dry-run`/`<out>.cuts.json` 为准；快照只比较语义字段（段 `video/start_t/end_t/reason/transition_after/effects/matte` + 全局 `video/intent/style/fade_out/black_tail/subtitles`），空白/键序/未知字段不计变更；`auto` 不自动留 plan 快照（需 `plan snapshot` 或 `render --dry-run`）；快照写失败仅 stderr 警告不影响出片。
+- 仍不可组合（明确 `PlanError`/R9）：重叠或 effects × matte（同段 effects 与 matte 互斥）；matte 段不参与相邻重叠；透明导出 × 重叠/effects。第 11 批起 effects 可与相邻重叠共存、`--snap-beats/--snap-motion` 可与重叠/effects 同用（吸附后重叠约束非法仍报 `PlanError`/dry-run `errors[]`）。
+- `planar_replace`/`preview`（第 15 批）：track JSON 的 quad 两种写法等价——4 个 `[x,y]` 角点或扁平 8 数字 `[x1,y1,x2,y2,x3,y3,x4,y4]`（list/tuple/numpy），四点必须凸（非有限/错长度/类型错在 lint R9、dry-run、hook 报中文错并提示两种写法；凹陷/自交/共线/退化只报中文凸四边形/退化错误），统一归一化为 TL→TR→BR→BL；缺失帧原样透传；自动跟踪是色键（默认绿 `#008000`，`hue_range 45`/`min_saturation .25`/`min_value .25`/`min_area_fraction .001`/`smooth_window 5`；最大连通域 < `max(4px, .001×帧面积)` 的噪点帧按缺失→插值/透传；真实绿板 `#6b8155`/`#6f8456` 默认即检出），纯 numpy 非 AI，光照/遮挡/同色干扰会漂；`feather` ≥1 像素、<1 按最小边比例；`fit` 默认 contain、`background` 缺省透明；`preview` 与正式渲染同画布/帧率（取计划主源，宽 ≤1280、fps ≤30）并会执行 custom 插件代码（只对可信计划用）；`preview` 不编码视频、不留 plan 快照；`--frames` 是源视频 0 基帧号不是秒或成片帧号。
+- `matte` 图片输入（第 15 批）：`matte photo.jpg -w ws [-t ...] [-x ...] [--feather N] [--outline W] -o cutout.png`，支持 jpg/jpeg/png/webp/bmp，直接出 RGBA PNG（原图 RGB+alpha，全原图分辨率；内部推理长边 ≤1280），输出只接受 `.png`（默认 `ws/mattes/<id>/cutout.png`，JSON 的 `image_out`）；视频专用参数（`--start/--end/--ranges/--hide/--preview-video/--mask-out/--background/--transparent`）对图片报 `PARAM_INVALID`，不支持的图片后缀报 `IMAGE_FORMAT_UNSUPPORTED`。
+- `speech`（第 15 批）：本地 DSP 语音活动（非 ASR，0 token）：短时 RMS + 自适应阈值（p98 参考，偏轻录音下调；最响帧 ≤ -50dBFS 判 `SILENT_AUDIO`；稀疏响亮语音参考电平按最响帧 −20dB 抬起）；`--min-silence` 合并短间隙、`--min-speech` 丢弃短段。纯能量法分不清人声/音乐/噪声，只给有声/无声段，不转文字。
+- 环境（Kimi Code / Windows）：读图工具是 `Read`，读完立刻 `read-log <paths...> -w ws` 批量记账，否则 `scorecard`/`bill` 显示未记录；`cutlens --json | python` 管道在 Windows 可能按 GBK 坏掉，用 `PYTHONUTF8=1` / `python -X utf8`，或先写文件再 `encoding="utf-8"` 读；子进程用 `[sys.executable, "-m", "cutlens", ...]`，不依赖全局 bash 包装器。
+- 需转写的语音优先本地 `cutlens transcribe VIDEO -w ws --json`（默认严格离线、缺 faster-whisper/本地模型报 `ASR_UNAVAILABLE` 时跳过语音、`audio` 留空继续；只有 `--allow-download` 才联网）；`read-log` 未记账时 `bill/scorecard` 的 0 不代表没读图（看 `reads.status`/`note`/`read_log_command`）；字幕/蒙版/素材/账单/配乐来源等细节按需读 references，别整篇贴回上下文。
+- `repeats`（第 13–15 批）：全量逐帧帧对帧余弦对比全片（第 1 帧对全片每个合法后续帧、第 2 帧对全片每个合法后续帧……），**无固定 10 帧窗口**——不抽样、不设固定滑窗门槛、不把帧聚合成块向量；按 lag×位置分块仅为向量化/省内存；任意帧偏移对齐。逐帧 ≥`--frame-threshold` 记为命中，连续命中帧汇总成**任意长度**的 run，低于阈值即断裂、不合并/不桥接；`--min-frames`（默认 2，可设 1）只定义成段至少几帧，默认排除单帧巧合/转场/黑屏；`--window` 仅为已弃用兼容别名（等价 `--min-frames`，两者同给报 `REPEATS_ARGS`）。候选准入 `frames≥--min-frames` 且均值 ≥`--threshold` 且 `lag_s≥--min-gap`；**计算评分** `evidence_score = Σ max(0, (sim − frame_threshold)/(1 − frame_threshold))` 用于排序、跨 lag 左右区间重叠 ≥50% 聚类去重、`--max-candidates` 截断；非均匀时间轴逐帧对按 `t[s+lag]−t[s] ≥ min_gap` 过滤（不合法帧断开 run）。候选 `confidence/min_similarity/mean_similarity/coverage/evidence_score/frames/hit_frames/hit_ratio/all_hit/exact/kind/static/needs_llm_review` 只表示画面向量相似，**不自动删、非语义判定**，是给大模型/人最终判断的提示（`needs_llm_review:true`；`static=true` 静景/口播更要确认）；`--plan` 另查 `source_overlaps`（同源区间重用，短于 `min_frames` 也能发现）；`--sheet` ≤5 候选联系表（`<ws>/sheets/repeats_*.jpg`，无候选不写）；`stats` 为 `frames/lags/comparisons/runs_total/runs_considered/candidates/clusters_merged/truncated/min_frames/elapsed_s`，第 15 批起另有 `total_candidates/cross_segment_candidates/same_segment_candidates`（旧 stats `windows/window_pairs/blocks_scanned/blocks_flagged/runs_raw`、候选 `left_block/right_block` 已移除）。**第 15 批跨段标记**：plan 候选加 `left_segment/right_segment`（左右起始帧所在计划段，1 起）与 `within_segment/cross_segment`（左右在同一段 vs 跨段/跨多段，互斥互补）；单视频候选这些恒为 `false`/`null`。`--only-cross-segment`（仅 `--plan`、纯开关）只输出 `cross_segment=true` 的候选，同段候选只计数、聚类去重但不占 `--max-candidates` 名额，`source_overlaps` 仍单独报告；单视频用它报 `REPEATS_ARGS`（退出 2）。错误 `REPEATS_ARGS`(退出2)/`REPEATS_NOT_INDEXED`/`REPEATS_PLAN`/`REPEATS_FAILED`(退出1)。
+- 全局输出预算（第 13 批）：默认 6000 字符（`CUTLENS_OUTPUT_BUDGET` 可调，0=关闭；`--max-output N`/`--no-output-budget` 覆盖）。未超限逐字节不变、退出码不变；超限完整输出落盘（`CUTLENS_OUTPUT_DIR` > 显式 `-w` 的 `<ws>/outputs` > `~/.cache/cutlens/outputs`），stdout 变回执（`output_budget{limit_chars,actual_chars,spilled,full_output,command,...}`）；落盘失败 stderr 警告并安全降级。**拿到回执后只用 `result show` 取字段/路径/切片/行（`--fields/--path/--limit/--offset`、文本 `--head/--tail/--lines/--grep`），禁止直接 cat 整个落盘文件；优先 `--summary`/`--fields`。** `result` 自身输出也受预算；错误 `RESULT_NOT_FOUND/RESULT_INVALID`(退出1)、`RESULT_ARGS`(退出2)。
+
+## references（按需读）
+
+- `references/commands.md`：全部命令选项与机读字段（prep/shots/sheet/music/speech/render/preview/lint/qc/notes/audio/transcribe/read-log/asset/flow-check/scorecard/bill 等；含第 10–11 批重叠转场/段内特效/插件参数表与 `plan snapshot/diff/snapshots`、`--fields`、`search`/`asset list/search --json`，第 12 批 keyframe_mode/qc 窗口/music auto·duck/transcribe/reads，第 13–14 批 `repeats`（全量逐帧/无固定窗口/连续命中段/evidence_score）、全局输出预算与 `result show/list`，第 15 批 `planar_replace` 参数/track JSON（含 M27 扁平 8 数写法、`min_area_fraction` 与新自动色键默认）、`preview`、qc `internal_cuts`/`-w`/`qc_preflight` 软接缝、matte 图片输入、`speech`、repeats 跨段字段/`--only-cross-segment`、Kimi Code/Windows 运行注意）
+- `references/matte-subtitles.md`：抠蒙版（matte，视频蒙版缓存 + 图片直接 RGBA PNG）与字幕（subtitles）完整参数、错误码、透明导出限制、matte 与重叠/effects 互斥
+- `references/pitfalls.md`：embedder、抽帧时间码、账口径、ffmpeg/PowerShell 兼容、成本优化参数与实测口径、`plan diff` 读取纪律与 `--fields` 坑、第 12 批 keyframe_mode/qc 非硬切窗口/BGM auto·duck/ASR 离线与读图未记录提示、第 13–14 批 repeats 全量逐帧/连续命中段/evidence_score 语义与输出预算/result 读取纪律、第 15 批 Kimi Code（Read/read-log 批量、UTF-8 管道、`python -m cutlens` 子进程）、planar_replace/preview（含 M27 扁平 quad 与新默认）、qc internal_cuts/软接缝/-w、matte 图片、speech VAD、repeats 跨段
+- `references/cc0-music.md`：可商用/CC0 配乐与音效来源清单、许可核对提醒、下载后 `asset import -k music` / `--music` + `music inspect` 用法

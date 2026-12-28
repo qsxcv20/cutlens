@@ -17,6 +17,21 @@ from typing import Any
 from cutlens.recipes import Recipe
 
 FADE_ALIASES = {"fade_black", "fade_to_black", "fade", "渐隐黑", "渐隐", "黑屏收尾"}
+LINT_STYLES = ("standard", "full_clip", "long_take")
+LINT_STYLE_ALIASES = {"story": "long_take"}
+RHYTHM_RULES = frozenset({"R1", "R2", "R3"})
+RHYTHM_SILENCED_STYLES = frozenset({"full_clip", "long_take"})
+
+
+def normalize_lint_style(value: Any) -> str:
+    style = str(value or "standard").strip().lower().replace("-", "_")
+    style = LINT_STYLE_ALIASES.get(style, style)
+    if style not in LINT_STYLES:
+        raise ValueError(
+            f"未知 lint style：{value}（可选 {' / '.join(LINT_STYLES)}；"
+            f"别名 story → long_take）"
+        )
+    return style
 
 
 @dataclass
@@ -35,7 +50,29 @@ class Finding:
         }
 
 
-def lint_plan(
+@dataclass
+class LintReport:
+    style: str
+    findings: list[Finding]
+    suppressed: list[Finding]
+
+    @property
+    def errors(self) -> list[Finding]:
+        return [f for f in self.findings if f.level == "error"]
+
+    @property
+    def warnings(self) -> list[Finding]:
+        return [f for f in self.findings if f.level != "error"]
+
+
+def count_by_rule(findings: list[Finding]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for f in findings:
+        counts[f.rule] = counts.get(f.rule, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def _collect_findings(
     plan: dict[str, Any], recipe: Recipe, *, plan_path: Path | None = None
 ) -> list[Finding]:
     findings: list[Finding] = []
@@ -100,6 +137,8 @@ def lint_plan(
         t = s.get("transition_after")
         if not t:
             continue
+        if isinstance(t, dict):
+            continue  # 重叠转场对象由 R9 校验
         if t not in ("hard_cut", "fade_black") and not str(t).startswith(
             ("ast-", "trans")
         ):
@@ -120,10 +159,148 @@ def lint_plan(
 
     # R5 渐隐黑只用于收尾（含中文别名——配方语义表里就写着「渐隐黑」）
     for i, s in enumerate(segs[:-1], start=1):
-        if s.get("transition_after") in FADE_ALIASES:
+        t_after = s.get("transition_after")
+        if isinstance(t_after, str) and t_after in FADE_ALIASES:
             findings.append(
                 Finding("error", "R5", f"段 {i} 用了渐隐黑类转场，只允许在片尾", i)
             )
+
+    # R9 重叠转场与段内 effects 规格（格式/越界/冲突/自定义插件可用性）
+    from cutlens.effects import (
+        EffectError,
+        check_effect_available,
+        normalize_overlap_spec,
+        normalize_segment_effects,
+    )
+
+    plan_dir = plan_path.parent if plan_path is not None else None
+    seg_count = len(segs)
+    overlap_after: dict[int, Any] = {}
+    for i, s in enumerate(segs, start=1):
+        dur = float(s["end_t"]) - float(s["start_t"])
+        raw_tr = s.get("transition_after")
+        if isinstance(raw_tr, dict):
+            try:
+                ov_spec = normalize_overlap_spec(raw_tr, index=i - 1)
+            except EffectError as e:
+                findings.append(
+                    Finding("error", "R9", f"段 {i} 重叠转场无效：{e}", i)
+                )
+                ov_spec = None
+            if ov_spec is not None:
+                overlap_after[i] = ov_spec
+                if i == seg_count:
+                    findings.append(
+                        Finding(
+                            "error",
+                            "R9",
+                            f"段 {i} 的 transition_after 是重叠转场，但最后一段之后没有下一段可重叠",
+                            i,
+                        )
+                    )
+                elif ov_spec.overlap >= dur:
+                    findings.append(
+                        Finding(
+                            "error",
+                            "R9",
+                            f"段 {i} 重叠 {ov_spec.overlap:g}s 必须小于段时长 {dur:g}s",
+                            i,
+                        )
+                    )
+                try:
+                    check_effect_available(
+                        ov_spec.effect,
+                        plan_dir,
+                        kind="transition",
+                        what=f"段 {i} transition_after",
+                    )
+                except EffectError as e:
+                    findings.append(Finding("error", "R9", str(e), i))
+        elif raw_tr not in (None, "") and not isinstance(raw_tr, (str, dict)):
+            findings.append(
+                Finding(
+                    "error",
+                    "R9",
+                    f"段 {i} transition_after 必须是素材 id 字符串或重叠转场对象：{raw_tr!r}",
+                    i,
+                )
+            )
+        effects = []
+        raw_effects = s.get("effects")
+        if raw_effects is not None and not isinstance(raw_effects, list):
+            findings.append(
+                Finding("error", "R9", f"段 {i} effects 无效：必须是数组", i)
+            )
+            raw_effects = []
+        for raw_item in raw_effects or []:
+            try:
+                effects.extend(normalize_segment_effects([raw_item], index=i - 1))
+            except EffectError as e:
+                # 单项无效不阻断其余项检查（一次 lint 报全所有问题）
+                findings.append(Finding("error", "R9", f"段 {i} {e}", i))
+        prev_ov = overlap_after.get(i - 1)
+        next_ov = overlap_after.get(i)
+        for j, se in enumerate(effects, start=1):
+            end = dur if se.end_t is None else se.end_t
+            if se.start_t >= dur:
+                findings.append(
+                    Finding(
+                        "error",
+                        "R9",
+                        f"段 {i} effects[{j}] 起点 {se.start_t:g}s 超出段时长 {dur:g}s"
+                        "（start_t/end_t 相对该段源入点）",
+                        i,
+                    )
+                )
+            if end > dur + 1e-6:
+                findings.append(
+                    Finding(
+                        "error",
+                        "R9",
+                        f"段 {i} effects[{j}] 终点 {end:g}s 超出段时长 {dur:g}s",
+                        i,
+                    )
+                )
+            try:
+                check_effect_available(
+                    se.effect,
+                    plan_dir,
+                    kind="segment",
+                    what=f"段 {i} effects[{j}]",
+                )
+            except EffectError as e:
+                findings.append(Finding("error", "R9", str(e), i))
+        if effects and s.get("matte") is not None:
+            findings.append(
+                Finding(
+                    "error",
+                    "R9",
+                    f"段 {i} 不能同时使用 matte 与 effects（请拆段或去掉其一）",
+                    i,
+                )
+            )
+        if s.get("matte") is not None and (prev_ov is not None or next_ov is not None):
+            findings.append(
+                Finding(
+                    "error",
+                    "R9",
+                    f"段 {i} 使用 matte，暂不支持同时参与重叠转场（请改用旧版转场素材 id 或拆段）",
+                    i,
+                )
+            )
+        if prev_ov is not None or next_ov is not None:
+            total_ov = (prev_ov.overlap if prev_ov else 0.0) + (
+                next_ov.overlap if next_ov else 0.0
+            )
+            if total_ov >= dur:
+                findings.append(
+                    Finding(
+                        "error",
+                        "R9",
+                        f"段 {i} 与相邻段重叠合计 {total_ov:g}s ≥ 段时长 {dur:g}s，主区间必须大于 0",
+                        i,
+                    )
+                )
 
     # R6 每段必须写剪辑理由（规范与机器校验对齐）
     for i, s in enumerate(segs, start=1):
@@ -171,6 +348,39 @@ def lint_plan(
     return findings
 
 
+def run_lint(
+    plan: dict[str, Any],
+    recipe: Recipe,
+    *,
+    plan_path: Path | None = None,
+    style: Any = None,
+) -> LintReport:
+    resolved = normalize_lint_style(
+        style if style not in (None, "") else plan.get("style")
+    )
+    all_findings = _collect_findings(plan, recipe, plan_path=plan_path)
+    if resolved in RHYTHM_SILENCED_STYLES:
+        suppressed = [f for f in all_findings if f.rule in RHYTHM_RULES]
+        active = [f for f in all_findings if f.rule not in RHYTHM_RULES]
+    else:
+        suppressed, active = [], all_findings
+    return LintReport(style=resolved, findings=active, suppressed=suppressed)
+
+
+def lint_plan(
+    plan: dict[str, Any],
+    recipe: Recipe,
+    *,
+    plan_path: Path | None = None,
+    style: Any = None,
+) -> list[Finding]:
+    return run_lint(plan, recipe, plan_path=plan_path, style=style).findings
+
+
+def _rule_breakdown(findings: list[Finding]) -> str:
+    return " / ".join(f"{r}×{n}" for r, n in count_by_rule(findings).items())
+
+
 def format_findings(findings: list[Finding]) -> str:
     if not findings:
         return "lint 通过：计划符合配方规范。"
@@ -179,3 +389,33 @@ def format_findings(findings: list[Finding]) -> str:
         seg = f"（段 {f.segment}）" if f.segment else ""
         lines.append(f"  [{f.level}] {f.rule}{seg} {f.message}")
     return "\n".join(lines)
+
+
+def format_report(report: LintReport, *, summary: bool = False) -> str:
+    errors, warnings = report.errors, report.warnings
+    suppressed_note = ""
+    if report.suppressed:
+        suppressed_note = (
+            f" · 抑制 {len(report.suppressed)} 条节奏建议（{_rule_breakdown(report.suppressed)}）"
+        )
+    if summary:
+        verdict = "lint 通过" if not errors else "lint 未通过"
+        lines = [
+            (
+                f"{verdict}：{len(errors)} error · {len(warnings)} warning"
+                f" · style={report.style}{suppressed_note}"
+            )
+        ]
+        for f in errors:
+            seg = f"（段 {f.segment}）" if f.segment else ""
+            lines.append(f"  [{f.level}] {f.rule}{seg} {f.message}")
+        if warnings and not errors:
+            lines.append(f"  warning 分布：{_rule_breakdown(warnings)}")
+        return "\n".join(lines)
+    text = format_findings(report.findings)
+    if report.suppressed:
+        text += (
+            f"\n（style={report.style}，"
+            f"已抑制 {len(report.suppressed)} 条节奏建议：{_rule_breakdown(report.suppressed)}）"
+        )
+    return text
