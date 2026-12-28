@@ -21,6 +21,7 @@ from cutlens.subtitles import (
     analyze_subtitles,
     load_subtitle_config,
     normalize_style,
+    overlay_filter_step,
     parse_srt,
     render_subtitle_overlays,
 )
@@ -801,3 +802,67 @@ def test_render_plan_subtitles_with_bgm_and_cross_cut_cue(tmp_path):
     cuts = json.loads(Path(str(made) + ".cuts.json").read_text(encoding="utf-8"))
     assert cuts["subtitles"]["rendered"] == 1
     assert cuts["subtitles"]["cues"][0]["start"] == 0.35 and cuts["subtitles"]["cues"][0]["end"] == 0.65
+
+
+def test_burn_subtitles_does_not_extend_video_duration(tmp_path):
+    step = overlay_filter_step(
+        1, {"x": 0, "y": 0, "start": 0.2, "end": 1.5}, "0:v"
+    )
+    assert "eof_action=pass" in step
+    assert "enable='gte(t,0.200)*lt(t,1.500)'" in step
+
+    ws = Workspace(tmp_path / "ws_sub_dur").ensure()
+    raw = tmp_path / "av4s.mp4"
+    ffmpeg, ffprobe = require_ffmpeg()
+    subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=4.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4.0:sample_rate=44100",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            str(raw),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    src = resolve_source(ws, str(raw))
+    plan = {
+        "video": src.video_id,
+        "fade_out": 0,
+        "segments": [{"start_t": 0.0, "end_t": 4.0, "reason": "四秒"}],
+        "subtitles": {
+            "cues": [{"start": 0.2, "end": 1.5, "text": "hello world"}],
+            "style": {"font": "Arial", "size": 20, "outline": 1},
+        },
+    }
+    out = tmp_path / "sub4s.mp4"
+    made = render_plan(ws, plan, out)
+    assert made.is_file()
+    pr = subprocess.run(
+        [
+            ffprobe, "-v", "error",
+            "-show_entries", "stream=codec_type,duration,nb_frames",
+            "-of", "json", str(made),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    streams = json.loads(pr.stdout)["streams"]
+    video = next(s for s in streams if s["codec_type"] == "video")
+    audio = next(s for s in streams if s["codec_type"] == "audio")
+    assert int(video["nb_frames"]) == 120
+    assert abs(float(video["duration"]) - 4.0) < 0.05
+    assert abs(float(audio["duration"]) - 4.0) < 0.05
+    cuts = json.loads(Path(str(made) + ".cuts.json").read_text(encoding="utf-8"))
+    assert abs(float(cuts["duration"]) - 4.0) < 0.05
+    frames = _all_rgb_frames(made, 320, 180).astype(int)
+    assert len(frames) == 120
+    # 字幕仅出现在 [0.2, 1.5)：t=1.0 显示浅色字，t=0.1 与 t=1.8 不显示
+    def white_px(idx: int) -> int:
+        fr = frames[idx]
+        return int(((fr[..., 0] > 170) & (fr[..., 1] > 170) & (fr[..., 2] > 170)).sum())
+
+    assert white_px(30) > 30
+    assert white_px(3) < 10
+    assert white_px(54) < 10

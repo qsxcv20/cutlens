@@ -1019,3 +1019,52 @@ def test_spill_files_not_written_into_repo_tree(tmp_path, monkeypatch):
     ]
     assert not (cutlens_dir / "outputs").exists()
     assert not (tmp_path / "outputs").exists()
+
+
+def test_brief_and_explain_small_outputs_respect_budget(tmp_path, monkeypatch):
+    plan = tmp_path / "plan.json"
+    plan.write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {"start_t": i * 4.0, "end_t": (i + 1) * 4.0, "reason": f"s{i}"}
+                    for i in range(10)
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    spill = tmp_path / "spill"
+    cases = [
+        (["lint", str(plan), "--brief"], 0),
+        (["lint", str(plan), "--json", "--brief"], 0),
+        (["lint", str(plan), "--brief", "--style", "long_take"], 0),
+        (["explain", "plan"], 0),
+        (["explain", "--list"], 0),
+        (["explain", "qc", "--json"], 0),
+        (["explain", "--list", "--json"], 0),
+        (["explain", "nope", "--json"], 2),
+    ]
+    for args, code in cases:
+        monkeypatch.setenv("CUTLENS_OUTPUT_DIR", str(spill))
+        monkeypatch.delenv("CUTLENS_OUTPUT_BUDGET", raising=False)
+        res_default = _invoke(args)
+        assert res_default.exit_code == code, (args, res_default.output)
+        assert len(res_default.stdout) < 6000, (args, len(res_default.stdout))
+
+        monkeypatch.setenv("CUTLENS_OUTPUT_BUDGET", "0")
+        res_off = _invoke(args)
+        assert res_off.exit_code == code, (args, res_off.output)
+        assert res_default.stdout == res_off.stdout, args
+        assert res_default.stderr == res_off.stderr, args
+        if "--json" in args:
+            assert len(res_default.stdout.splitlines()) == 1
+    assert _spill_files(spill) == []
+
+    # 显式收紧预算时 explain 也走既有落盘/回执机制
+    monkeypatch.setenv("CUTLENS_OUTPUT_DIR", str(spill))
+    res_small = _invoke(["explain", "fields", "--json", "--max-output", "200"])
+    assert res_small.exit_code == 0, res_small.output
+    data, full = _receipt_json(res_small)
+    assert data["output_budget"]["spilled"] is True
+    assert json.loads(full.read_text(encoding="utf-8"))["topic"] == "fields"

@@ -3,8 +3,8 @@
 只依赖 ffmpeg + numpy/Pillow（不引入 OpenCV）。约定：
 - 帧为 numpy uint8 (H, W, 3) RGB，与成片画布同尺寸（已 scale+pad+fps 对齐）；
 - 每帧时间取采样中心 (k+0.5)/fps，转场进度 u=(k+0.5)/N；
-- 视频 x264 veryfast crf20 yuv420p + AAC 128k 44.1k 立体声，与普通段编码参数一致，
-  保证 concat -c copy 可用。
+- 视频 x264 veryfast crf20 yuv420p（无音轨），音频单独输出无损 PCM WAV（44.1k 立体声），
+  整片所有 part 拼好后统一做唯一一次 AAC 编码，避免逐段 AAC priming 漂移。
 """
 
 from __future__ import annotations
@@ -24,11 +24,52 @@ from cutlens.video import require_ffmpeg
 
 @dataclass
 class AudioPlan:
-    """音频输入与滤镜（rawvideo 占输入 0，音频从输入 1 起）。"""
+    """音频输入与滤镜（独立音频编码命令：输入从 0 起编号）。"""
 
     inputs: list[str] = field(default_factory=list)
     filter_complex: str | None = None
     af: str | None = None
+
+
+def encode_audio_wav(
+    audio: AudioPlan,
+    out_path: Path,
+    *,
+    dur: float,
+    what: str = "音频",
+) -> None:
+    """按 AudioPlan 输出无损 PCM WAV（供整片音轨拼接；不做 AAC 编码）。"""
+    ffmpeg, _ = require_ffmpeg()
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *audio.inputs]
+    if audio.filter_complex:
+        cmd += ["-filter_complex", audio.filter_complex, "-map", "[aout]"]
+    else:
+        cmd += ["-map", "0:a:0"]
+        if audio.af:
+            cmd += ["-af", audio.af]
+    cmd += [
+        "-vn",
+        "-c:a",
+        "pcm_s16le",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-t",
+        _dur_text(dur),
+        str(out_path),
+    ]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"{what}音频编码失败：{proc.stderr.strip()[:400]}")
 
 
 def _dur_text(dur: float) -> str:
@@ -80,10 +121,11 @@ def overlap_audio(
     """重叠窗音频：A 尾切片与 B 头切片等长交叉淡化（acrossfade，三角曲线）。"""
     inputs: list[str] = []
     parts: list[str] = []
-    idx = 1
-    for src, has, start, tag in (
-        (source_a, has_audio_a, a_src_start, "aa"),
-        (source_b, has_audio_b, b_src_start, "ab"),
+    for idx, (src, has, start, tag) in enumerate(
+        (
+            (source_a, has_audio_a, a_src_start, "aa"),
+            (source_b, has_audio_b, b_src_start, "ab"),
+        )
     ):
         if has and src is not None:
             inputs += ["-ss", f"{start:.6f}", "-i", str(src)]
@@ -94,7 +136,6 @@ def overlap_audio(
             f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"apad=whole_dur={dur:.6f}[{tag}]"
         )
-        idx += 1
     graph = ";".join(parts) + f";[aa][ab]acrossfade=d={dur:.6f}:c1=tri:c2=tri[aout]"
     return AudioPlan(inputs=inputs, filter_complex=graph)
 
@@ -239,7 +280,7 @@ class RawFrameReader:
 
 
 class FrameEncoder:
-    """原始 RGB 帧 → ffmpeg（libx264 + AAC）流式编码器。"""
+    """原始 RGB 帧 → ffmpeg（libx264 视频，无音轨）流式编码器。"""
 
     def __init__(
         self,
@@ -248,7 +289,6 @@ class FrameEncoder:
         canvas: tuple[int, int],
         fps: float,
         frames: int,
-        audio: AudioPlan,
         what: str = "编码特效片段",
     ) -> None:
         self.out_path = Path(out_path)
@@ -256,7 +296,6 @@ class FrameEncoder:
         self.fps = float(fps)
         self.frames = int(frames)
         self.dur = self.frames / self.fps
-        self.audio = audio
         self.what = what
         self._proc: subprocess.Popen[bytes] | None = None
         self._err: Any = None
@@ -280,22 +319,8 @@ class FrameEncoder:
             f"{self.fps:g}",
             "-i",
             "pipe:0",
-            *self.audio.inputs,
-        ]
-        if self.audio.filter_complex:
-            cmd += [
-                "-filter_complex",
-                self.audio.filter_complex,
-                "-map",
-                "0:v:0",
-                "-map",
-                "[aout]",
-            ]
-        else:
-            cmd += ["-map", "0:v:0", "-map", "1:a:0"]
-            if self.audio.af:
-                cmd += ["-af", self.audio.af]
-        cmd += [
+            "-map",
+            "0:v:0",
             "-c:v",
             "libx264",
             "-preset",
@@ -304,14 +329,7 @@ class FrameEncoder:
             "20",
             "-pix_fmt",
             "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
+            "-an",
             "-frames:v",
             str(self.frames),
             "-t",
@@ -536,17 +554,22 @@ def render_overlap_part(
     b_effect_offset: int = 0,
     b_segment_frames: int | None = None,
     what: str = "重叠转场",
+    audio_out: Path | None = None,
+    fade_in: float = 0.0,
+    fade_in_offset: float = 0.0,
 ) -> Path:
     """渲染重叠窗：解码 A 尾 N 帧 + B 头 N 帧，先套各自段内效果，再逐帧 hook(out_a, in_b, u, ctx)。
 
     A 尾/B 头的段内效果按段局部帧号（相对各自源入点）判断是否落在 [start_frame, end_frame)，
-    音频交叉淡化不变。
+    音频交叉淡化输出为无损 PCM WAV（audio_out 给定）供整片统一编码。
     """
     n = int(frames)
     dur = n / fps
     audio = overlap_audio(
         source_a, has_audio_a, a_src_start, source_b, has_audio_b, b_src_start, dur
     )
+    if audio_out is not None:
+        encode_audio_wav(audio, audio_out, dur=dur, what=what)
     reader_a = RawFrameReader(source_a, a_src_start, n, canvas, fps, what=f"{what}·A 尾解码")
     reader_b = RawFrameReader(source_b, b_src_start, n, canvas, fps, what=f"{what}·B 头解码")
     base_ctx = _ctx_base(canvas, fps, n, effect_params, plan_dir)
@@ -577,9 +600,7 @@ def render_overlap_part(
     with (
         reader_a as ra,
         reader_b as rb,
-        FrameEncoder(
-            out_path, canvas=canvas, fps=fps, frames=n, audio=audio, what=what
-        ) as enc,
+        FrameEncoder(out_path, canvas=canvas, fps=fps, frames=n, what=what) as enc,
     ):
         for k in range(n):
             fa = ra.read_frame()
@@ -621,6 +642,13 @@ def render_overlap_part(
                 }
             )
             out = hook(fa, fb, u, ctx)
+            if fade_in > 0:
+                g_t = fade_in_offset + k / fps
+                if g_t < fade_in:
+                    in_factor = max(0.0, g_t / fade_in)
+                    out = np.clip(
+                        np.rint(out.astype(np.float32) * in_factor), 0, 255
+                    ).astype(np.uint8)
             enc.write(out)
     return out_path
 
@@ -639,8 +667,10 @@ def iter_effect_frames(
     what: str = "特效段",
     frame_offset: int = 0,
     segment_frames: int | None = None,
+    fade_in: float = 0.0,
+    fade_in_offset: float = 0.0,
 ) -> Iterator[np.ndarray]:
-    """逐帧解码 + 依序套用落在该帧的段内效果 + 片尾视频渐隐（线性 RGB 乘法）。"""
+    """逐帧解码 + 依序套用落在该帧的段内效果 + 片头淡入/片尾渐隐（线性 RGB 乘法）。"""
     n = int(frames)
     dur = n / fps
     total_frames = int(segment_frames) if segment_frames is not None else n
@@ -674,6 +704,12 @@ def iter_effect_frames(
                 if t_frame >= fade_start:
                     factor = max(0.0, 1.0 - (t_frame - fade_start) / read_fade)
                     frame = np.clip(np.rint(frame.astype(np.float32) * factor), 0, 255).astype(np.uint8)
+            if fade_in > 0:
+                t_frame = k / fps
+                g_t = fade_in_offset + t_frame
+                if g_t < fade_in:
+                    factor = max(0.0, g_t / fade_in)
+                    frame = np.clip(np.rint(frame.astype(np.float32) * factor), 0, 255).astype(np.uint8)
             yield frame
 
 
@@ -695,8 +731,11 @@ def render_fx_segment(
     what: str = "特效段",
     frame_offset: int = 0,
     segment_frames: int | None = None,
+    audio_out: Path | None = None,
+    fade_in: float = 0.0,
+    fade_in_offset: float = 0.0,
 ) -> Path:
-    """渲染带段内逐帧效果的整段：流式解码→效果链→编码（含原声/淡入淡出/补齐）。"""
+    """渲染带段内逐帧效果的整段：流式解码→效果链→编码（视频无音轨；音频单独 PCM WAV）。"""
     n = int(frames)
     dur = n / fps
     audio = simple_audio(
@@ -708,9 +747,9 @@ def render_fx_segment(
         seam_fade_in=seam_fade_in,
         seam_fade_out=seam_fade_out,
     )
-    with FrameEncoder(
-        out_path, canvas=canvas, fps=fps, frames=n, audio=audio, what=what
-    ) as enc:
+    if audio_out is not None:
+        encode_audio_wav(audio, audio_out, dur=dur, what=what)
+    with FrameEncoder(out_path, canvas=canvas, fps=fps, frames=n, what=what) as enc:
         for frame in iter_effect_frames(
             source,
             src_start=src_start,
@@ -724,6 +763,8 @@ def render_fx_segment(
             what=what,
             frame_offset=frame_offset,
             segment_frames=segment_frames,
+            fade_in=fade_in,
+            fade_in_offset=fade_in_offset,
         ):
             enc.write(frame)
     return out_path

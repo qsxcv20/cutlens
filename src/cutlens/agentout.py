@@ -114,3 +114,227 @@ def project_payload(
     if not isinstance(projected, dict):
         raise FieldsError("--fields 只能用于 JSON 对象输出")
     return projected
+
+
+# ── --brief 紧凑输出（render/qc/lint 的文本与 JSON 核心键）──────────────
+
+BRIEF_MESSAGE_MAX = 80
+BRIEF_ITEM_LIMIT = 8
+
+
+def clip_text(value: Any, limit: int = BRIEF_MESSAGE_MAX) -> str:
+    text = "" if value is None else str(value)
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[:limit]
+    return text[: limit - 1] + "…"
+
+
+def _brief_messages(items: Any) -> list[str]:
+    return [clip_text(item) for item in list(items or [])[:BRIEF_ITEM_LIMIT]]
+
+
+def _slim_snapshot(snap: Any) -> dict[str, Any] | None:
+    if not isinstance(snap, dict):
+        return None
+    out: dict[str, Any] = {}
+    if "rev" in snap:
+        out["rev"] = snap["rev"]
+    if "segment_count" in snap:
+        out["segment_count"] = snap["segment_count"]
+    return out or None
+
+
+def _slim_preflight(pre: Any) -> dict[str, int] | None:
+    if not isinstance(pre, dict):
+        return None
+    seams = pre.get("soft_seams") or []
+    return {
+        "internal_cuts": len(pre.get("internal_cuts") or []),
+        "soft_seams": sum(
+            1
+            for seam in seams
+            if isinstance(seam, dict) and seam.get("soft")
+        ),
+        "warnings": len(pre.get("warnings") or []),
+    }
+
+
+def build_render_dry_brief(report: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": bool(report.get("ok")),
+        "errors": _brief_messages(report.get("errors")),
+        "warnings": _brief_messages(report.get("warnings")),
+        "expected_duration": report.get("expected_duration"),
+        "fps": report.get("fps"),
+        "cuts_fixed": int(report.get("cuts_fixed") or 0),
+        "frame_mismatches": int(report.get("frame_mismatches") or 0),
+    }
+    pre = _slim_preflight(report.get("qc_preflight"))
+    if pre is not None:
+        out["qc_preflight"] = pre
+    snap = _slim_snapshot(report.get("plan_snapshot"))
+    if snap is not None:
+        out["plan_snapshot"] = snap
+    return out
+
+
+def format_render_dry_brief_text(report: dict[str, Any]) -> str:
+    errors = list(report.get("errors") or [])
+    warnings = list(report.get("warnings") or [])
+    segments = len(report.get("segments") or [])
+    line = (
+        f"render dry-run ok={'true' if report.get('ok') else 'false'}"
+        f" | 输出={report.get('out')}"
+        f" | 期望={float(report.get('expected_duration') or 0):.2f}s"
+        f" | 段={segments}"
+        f" | 警告={len(warnings)}"
+    )
+    if errors:
+        line += f" | 错误={len(errors)}\n错误: {clip_text(errors[0])}"
+    return line
+
+
+def build_render_brief(
+    payload: dict[str, Any], cuts_data: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    cuts = cuts_data if isinstance(cuts_data, dict) else {}
+    sub = cuts.get("subtitles") if isinstance(cuts.get("subtitles"), dict) else {}
+    warnings = sub.get("warnings") if sub else []
+    out: dict[str, Any] = {
+        "ok": bool(payload.get("ok", True)),
+        "errors": [],
+        "warnings": _brief_messages(warnings),
+        "duration": payload.get("duration"),
+        "fps": payload.get("fps"),
+        "cuts_fixed": int(payload.get("cuts_fixed") or 0),
+        "frame_mismatches": int(cuts.get("frame_mismatches") or 0),
+    }
+    if payload.get("output"):
+        out["output"] = payload["output"]
+    if payload.get("cuts_file"):
+        out["cuts_file"] = payload["cuts_file"]
+    snap = _slim_snapshot(payload.get("plan_snapshot"))
+    if snap is not None:
+        out["plan_snapshot"] = snap
+    return out
+
+
+def format_render_brief_text(
+    *,
+    ok: bool,
+    output: str,
+    duration: float | None,
+    segment_count: int,
+    warnings: int = 0,
+    errors: int = 0,
+) -> str:
+    line = (
+        f"render ok={'true' if ok else 'false'}"
+        f" | 输出={output}"
+        f" | 时长={float(duration or 0):.2f}s"
+        f" | 段={segment_count}"
+        f" | 警告={warnings}"
+    )
+    if errors:
+        line += f" | 错误={errors}"
+    return line
+
+
+def build_qc_brief(payload: dict[str, Any]) -> dict[str, Any]:
+    issues = list(payload.get("issues") or [])
+    brief_issues = [
+        {
+            "code": str(item.get("code") or ""),
+            "message": clip_text(item.get("message")),
+        }
+        for item in issues[:BRIEF_ITEM_LIMIT]
+    ]
+    cuts = payload.get("cuts") if isinstance(payload.get("cuts"), dict) else {}
+    check = cuts.get("check") if isinstance(cuts.get("check"), dict) else {}
+    cuts_brief = {
+        "expected": int(check.get("expected") or 0) if check else 0,
+        "detected": int(cuts.get("detected") or 0),
+        "missing": len(check.get("missing") or []) if check else 0,
+        "extra": len(check.get("extra") or []) if check else 0,
+    }
+    ac = payload.get("audio_check") if isinstance(payload.get("audio_check"), dict) else {}
+    ac_brief = {
+        "status": str(ac.get("status") or "skipped"),
+        "max_lag_ms": ac.get("max_lag_ms"),
+        "mismatches": len(ac.get("mismatches") or []),
+        "skipped": int(ac.get("skipped") or 0),
+    }
+    out: dict[str, Any] = {
+        "ok": bool(payload.get("ok")),
+        "verdict": payload.get("verdict"),
+        "issues": brief_issues,
+        "audio_check": ac_brief,
+        "cuts": cuts_brief,
+    }
+    duration = payload.get("duration")
+    if isinstance(duration, dict) and duration.get("expected") is not None:
+        out["duration_ok"] = not any(
+            item.get("code") == "DURATION_MISMATCH" for item in issues
+        )
+    else:
+        out["duration_ok"] = None
+    return out
+
+
+def format_qc_brief_text(payload: dict[str, Any]) -> str:
+    issues = list(payload.get("issues") or [])
+    codes = ",".join(
+        str(item.get("code") or "") for item in issues[:BRIEF_ITEM_LIMIT]
+    )
+    ac = payload.get("audio_check") if isinstance(payload.get("audio_check"), dict) else {}
+    line = (
+        f"qc verdict={payload.get('verdict')}"
+        f" ok={'true' if payload.get('ok') else 'false'}"
+        f" | issues={len(issues)}"
+    )
+    if codes:
+        line += f" codes={codes}"
+    line += (
+        f" | audio_check={ac.get('status') or 'skipped'}"
+        f"(max_lag_ms={ac.get('max_lag_ms')},"
+        f"mismatches={len(ac.get('mismatches') or [])},"
+        f"skipped={int(ac.get('skipped') or 0)})"
+    )
+    return line
+
+
+def _lint_finding_items(findings: Any) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    for finding in list(findings or [])[:BRIEF_ITEM_LIMIT]:
+        if isinstance(finding, dict):
+            code = finding.get("code", finding.get("rule"))
+            message = finding.get("message")
+        else:
+            code = getattr(finding, "rule", "")
+            message = getattr(finding, "message", "")
+        items.append({"code": str(code or ""), "message": clip_text(message)})
+    return items
+
+
+def build_lint_brief(report: Any) -> dict[str, Any]:
+    errors = list(getattr(report, "errors", []) or [])
+    warnings = list(getattr(report, "warnings", []) or [])
+    suppressed = list(getattr(report, "suppressed", []) or [])
+    return {
+        "ok": not errors,
+        "errors": _lint_finding_items(errors),
+        "warnings": _lint_finding_items(warnings),
+        "suppressed": len(suppressed),
+    }
+
+
+def format_lint_brief_text(report: Any) -> str:
+    errors = list(getattr(report, "errors", []) or [])
+    warnings = list(getattr(report, "warnings", []) or [])
+    suppressed = list(getattr(report, "suppressed", []) or [])
+    return (
+        f"lint ok={'true' if not errors else 'false'}"
+        f" errors={len(errors)} warnings={len(warnings)} suppressed={len(suppressed)}"
+    )

@@ -25,9 +25,13 @@ _SWITCH_FLAGS = (
     "--fps-compensate",
     "--no-fps-compensate",
     "--only-hard-cuts",
+    "--no-audio-check",
     "--allow-download",
     "--no-output-budget",
     "--only-cross-segment",
+    "--brief",
+    "--preflight",
+    "--verify",
 )
 _BOOL_WORDS = {"true", "false", "1", "0", "yes", "no", "on", "off"}
 _AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma"}
@@ -144,7 +148,8 @@ FieldsOpt = Annotated[
         "--fields",
         help=(
             "仅 --json 时生效：只输出所列字段（逗号分隔，支持点路径，"
-            "如 video_id,segments.start_t,segments.end_t；schema_version/ok 始终保留）；"
+            "如 video_id,segments.start_t,segments.end_t；schema_version/ok 始终保留；"
+            "--brief 精简 JSON 可能无 schema_version，只保留 ok）；"
             "纯文本输出忽略"
         ),
     ),
@@ -958,6 +963,13 @@ def lint(
             help="精简输出：只给计数/规则分布/抑制数，error 仍列明细（纯开关）",
         ),
     ] = False,
+    brief: Annotated[
+        bool,
+        typer.Option(
+            "--brief",
+            help="极简输出：文本一行摘要；配合 --json 只留 ok/errors/warnings/suppressed（纯开关，优先于 --summary）",
+        ),
+    ] = False,
     strict: Annotated[
         bool, typer.Option("--strict", help="warn 也算不通过（退出码 3；默认只有 error 才 3）")
     ] = False,
@@ -1001,7 +1013,11 @@ def lint(
         raise typer.Exit(1) from e
     errors, warnings = report.errors, report.warnings
     if as_json:
-        if summary:
+        if brief:
+            from cutlens.agentout import build_lint_brief
+
+            payload = build_lint_brief(report)
+        elif summary:
             payload = {
                 "schema_version": 1,
                 "ok": not errors,
@@ -1024,6 +1040,10 @@ def lint(
                 "findings": [f.to_dict() for f in report.findings],
             }
         _emit_json(payload, fields)
+    elif brief:
+        from cutlens.agentout import format_lint_brief_text
+
+        typer.echo(format_lint_brief_text(report))
     else:
         typer.echo(format_report(report, summary=summary))
     if errors or (strict and report.findings):
@@ -1138,7 +1158,7 @@ def qc(
         Path | None,
         typer.Option(
             "--expected-edl",
-            help="期望时间线 JSON：数组=硬切秒列表，或 {duration?,cuts?}；render cuts.json 含 parts 时自动跳过 overlap/transition/black 非硬切边界与窗口，internal_cuts（保留段内源片快切点）按内部剪点核对（不报 UNEXPECTED_CUT、缺失不报错）；显式 --expect-* 会覆盖对应字段",
+            help="期望时间线 JSON：数组=硬切秒列表，或 {duration?,cuts?}；render cuts.json 含 parts 时自动跳过 overlap/transition/black 非硬切边界与窗口，internal_cuts（保留段内源片快切点）按内部剪点核对（不报 UNEXPECTED_CUT、缺失不报错）；含 parts 时默认做音频核对（成片逐段 vs 源音频同步/内容 + 黑场静音，源视频用 -w 工作区只读解析），--no-audio-check 关闭、--audio-lag-ms 调容差；显式 --expect-* 会覆盖对应字段",
         ),
     ] = None,
     expect_duration: Annotated[
@@ -1182,7 +1202,28 @@ def qc(
         bool,
         typer.Option(
             "--only-hard-cuts",
-            help="只统计真实硬切：cuts.spikes/detected 排除 overlap/transition/black 窗口与黑场边界（纯开关）",
+            help="只统计真实硬切：cuts.spikes/detected 排除 overlap/transition/black/fade_in 窗口与黑场边界（纯开关）",
+        ),
+    ] = False,
+    no_audio_check: Annotated[
+        bool,
+        typer.Option(
+            "--no-audio-check",
+            help="关闭 --expected-edl（含 parts 的 render cuts.json）默认启用的音频核对（纯开关）",
+        ),
+    ] = False,
+    audio_lag_ms: Annotated[
+        float,
+        typer.Option(
+            "--audio-lag-ms",
+            help="音频核对容差（毫秒，默认 40）：|成片相对源音频滞后| 超过即 fail；±0.35s 归一化互相关",
+        ),
+    ] = 40.0,
+    brief: Annotated[
+        bool,
+        typer.Option(
+            "--brief",
+            help="极简输出：文本一行（verdict/issues/audio_check 摘要）；配合 --json 只留核心键（纯开关）",
         ),
     ] = False,
     as_json: Annotated[
@@ -1192,11 +1233,13 @@ def qc(
     fields: FieldsOpt = None,
     workspace: WorkspaceOpt = Path("cutlens-ws"),
 ) -> None:
-    r"""成片紧凑体检：硬切尖峰/黑场/响度/期望时长与剪点，默认零图片、低 token。
+    r"""成片紧凑体检：硬切尖峰/黑场/响度/期望时长与剪点/音频核对，默认零图片、低 token。
 
     与 flow-check 互补：flow-check 查接缝/配方；qc 直接量成片（低分辨率帧扫描 + 音频统计），
     给 pass / warn / fail 和紧凑异常列表；只有显式 --sheet-out 且确有异常时才出图。
-    统一接受 -w/--workspace（与其它命令一致；qc 只读成片本身，不读写工作区）。
+    统一接受 -w/--workspace：qc 不写工作区；音频核对时只读工作区解析源视频（video_id→路径）。
+    --expected-edl 为含 parts 的 render cuts.json 时默认逐段核对成片音频与源音频的同步/内容
+    及黑场静音（--no-audio-check 关闭，--audio-lag-ms 容差默认 40ms）。
     退出码：0 通过（warn 不改码）/ 3 有 error / 1 输入或解析失败。
     示例：cutlens qc out.mp4 --json
     示例：cutlens qc out.mp4 -w .\ws --json
@@ -1204,6 +1247,8 @@ def qc(
     示例：cutlens qc out.mp4 --range 60-75 --json（只查改动区间，未改段不重看）
     示例：cutlens qc out.mp4 --expected-edl edl.json --sheet-out qc_anomaly.jpg --json
     示例：cutlens qc out.mp4 --expected-edl edl.json --only-hard-cuts --json
+    示例：cutlens qc out.mp4 --expected-edl out.mp4.cuts.json -w .\ws --audio-lag-ms 40 --json
+    示例：cutlens qc out.mp4 --expected-edl out.mp4.cuts.json --no-audio-check --json
     """
     from cutlens.qc import (
         QcError,
@@ -1213,18 +1258,25 @@ def qc(
         write_anomaly_sheet,
     )
 
-    del workspace  # 占位：统一接受 -w，qc 只读成片本身
     try:
         exp_dur: float | None = None
         exp_cuts: list[float] | None = None
         exp_internal: list[Any] = []
         non_cut_windows: list[dict[str, Any]] = []
+        audio_parts: list[dict[str, Any]] | None = None
+        music: dict[str, Any] | None = None
+        head_black = 0.0
+        black_windows: list[dict[str, Any]] | None = None
         if expected_edl is not None:
             edl_spec = load_edl(expected_edl)
             exp_dur = edl_spec["duration"]
             exp_cuts = edl_spec["cuts"]
             exp_internal = list(edl_spec.get("internal_cuts") or [])
             non_cut_windows = list(edl_spec["non_cut_windows"])
+            audio_parts = edl_spec.get("parts")
+            music = edl_spec.get("music")
+            head_black = float(edl_spec.get("black_head") or 0.0)
+            black_windows = edl_spec.get("black_windows")
         if expect_duration is not None:
             if not math.isfinite(expect_duration) or expect_duration <= 0:
                 raise QcError("QC_ARGS", "--expect-duration 必须为正数")
@@ -1247,6 +1299,12 @@ def qc(
                 raise QcError("QC_ARGS", "--expect-cuts 不能为负或非有限值")
         if duration_tol < 0 or cut_tol < 0 or black_min_sec < 0:
             raise QcError("QC_ARGS", "容差/最短黑场阈值不能为负")
+        if not math.isfinite(audio_lag_ms) or audio_lag_ms < 0:
+            raise QcError(
+                "QC_ARGS",
+                "--audio-lag-ms 必须为非负有限数（毫秒）",
+                "常用 40（默认）；0 表示零容差",
+            )
         if not (0 <= black_luma <= 255):
             raise QcError("QC_ARGS", "--black-luma 必须在 0–255")
         range_t: tuple[float | None, float | None] | None = None
@@ -1269,6 +1327,13 @@ def qc(
             duration_tol=duration_tol,
             black_luma=black_luma,
             black_min_sec=black_min_sec,
+            audio_parts=audio_parts,
+            music=music,
+            audio_check=not no_audio_check,
+            audio_lag_ms=audio_lag_ms,
+            head_black=head_black,
+            black_windows=black_windows,
+            workspace=workspace,
         )
         if sheet_out is not None:
             payload["sheet"] = write_anomaly_sheet(video, payload, sheet_out)
@@ -1288,7 +1353,16 @@ def qc(
             typer.secho(f"qc 失败：{e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1) from e
     if as_json:
-        _emit_json(payload, fields)
+        if brief:
+            from cutlens.agentout import build_qc_brief
+
+            _emit_json(build_qc_brief(payload), fields)
+        else:
+            _emit_json(payload, fields)
+    elif brief:
+        from cutlens.agentout import format_qc_brief_text
+
+        typer.echo(format_qc_brief_text(payload))
     else:
         typer.echo(format_qc_text(payload))
     if not payload["ok"]:
@@ -2555,6 +2629,29 @@ def preview(
     typer.echo(format_preview(payload))
 
 
+def _emit_preflight_failure(
+    preflight: dict[str, Any],
+    *,
+    as_json: bool,
+    brief: bool,
+    fields: str | None,
+) -> None:
+    from cutlens.render import format_preflight_text
+
+    if as_json:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "stage": "preflight",
+            "errors": preflight.get("errors") or [],
+            "preflight": preflight,
+        }
+        if not brief:
+            payload = {"schema_version": 1, **payload}
+        _emit_json(payload, fields)
+        return
+    typer.echo(format_preflight_text(preflight))
+
+
 @app.command()
 def render(
     plan_file: Annotated[Path, typer.Argument(help="剪辑计划 JSON（AI 写的）")],
@@ -2635,8 +2732,9 @@ def render(
         typer.Option(
             "--music-duck/--no-music-duck",
             help=(
-                "自动压低配乐（原声作侧链 sidechaincompress，原声响时 BGM 降、安静处回升）："
-                "--music-volume auto 时默认开，显式数值时默认关；替换模式/原声无音轨时自动跳过并记录"
+                "自动压低配乐（按原声短时 RMS 包络生成 BGM 增益自动化："
+                "原声响时 BGM 压低、安静处回升）："
+                "--music-volume auto 时默认开，显式数值默认关；替换模式/原声无音轨时自动跳过并记录"
             ),
         ),
     ] = None,
@@ -2645,6 +2743,16 @@ def render(
         typer.Option(
             "--music-duck-db",
             help="duck 压低深度 dB（默认 8，范围 0..30；0=不压低）",
+        ),
+    ] = None,
+    target_lufs: Annotated[
+        str | None,
+        typer.Option(
+            "--target-lufs",
+            help=(
+                "终混响度目标 LUFS（默认关闭；设置后对最终混音按 ebur128 双遍对齐到目标"
+                " ±1 LU，真峰值限幅 ≤ -1.0 dBTP；叠加/替换都生效；无音轨时跳过并记录）"
+            ),
         ),
     ] = None,
     audio_normalize: Annotated[
@@ -2741,6 +2849,39 @@ def render(
             ),
         ),
     ] = False,
+    preflight: Annotated[
+        bool,
+        typer.Option(
+            "--preflight",
+            help=(
+                "渲染前预检：自动跑 lint + repeats 计划检查（跨段重复候选/同源区间重用仅告警）"
+                " + dry-run 的 qc_preflight（soft_seams/internal_cuts）；有 lint error 或"
+                " render 校验失败时不渲染、不写输出文件，输出紧凑错误摘要并退出码 3"
+                "（渲染失败仍为 1）；配合 --dry-run 时在 dry-run 输出附带 preflight 汇总；"
+                "配合 --json/--brief/--fields 可用（纯开关）"
+            ),
+        ),
+    ] = False,
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify",
+            help=(
+                "渲染后自动验收：对成片跑 qc（等价 qc out.mp4 --expected-edl out.mp4.cuts.json"
+                " -w ws，含 audio_check）与 flow-check；结果写入输出 JSON 的 verify 块"
+                "（qc/flow_check/failed）并在文本输出加 1-2 行摘要；verify.failed=true"
+                "（qc 有 error 或 flow-check 得分 <7）时 JSON ok=false、成片保留但"
+                "退出码 3（渲染失败仍为 1）；纯开关，--dry-run 下不渲染故跳过验收"
+            ),
+        ),
+    ] = False,
+    brief: Annotated[
+        bool,
+        typer.Option(
+            "--brief",
+            help="极简输出：文本 1-2 行摘要；配合 --json 只留核心键（纯开关）",
+        ),
+    ] = False,
     as_json: Annotated[
         bool, typer.Option("--json", help="输出 JSON（预检报告或成片结果；纯开关）")
     ] = False,
@@ -2752,22 +2893,32 @@ def render(
 ) -> None:
     r"""按计划切段 + 插入转场素材 + 合成成片；--music 可混入 BGM（叠加/替换、音量、淡入淡出）。
 
-    示例：cutlens render plan.json -o out.mp4 -w .\ws --dry-run --json
+    --preflight 渲染前自动跑 lint/repeats/qc_preflight，失败不渲染并退出 3；
+    --verify 渲染后自动 qc(--expected-edl cuts.json)+flow-check，失败保留成片并退出 3。
+    退出码：0 成功 / 3 预检或验收未通过 / 1 输入或渲染失败。
+    示例：cutlens render plan.json -o out.mp4 -w .\ws --preflight --verify --json --brief
     """
     from cutlens.progress import Progress
     from cutlens.render import (
         MusicOptionError,
+        build_preflight,
+        build_preflight_error,
         dry_run_plan,
         format_dry_run,
+        format_preflight_text,
+        format_verify_text,
         load_plan,
         normalize_music_duck_db,
+        normalize_target_lufs,
         parse_music_volume,
         render_plan,
+        run_verify,
     )
 
     try:
         volume_spec = parse_music_volume(music_volume)
         duck_db_val = normalize_music_duck_db(music_duck_db)
+        target_lufs_val = normalize_target_lufs(target_lufs)
     except MusicOptionError as e:
         if as_json:
             _emit_json_error(e.code, e.message, e.hint)
@@ -2792,6 +2943,9 @@ def render(
     report: dict[str, Any] | None = None
     music_path: Path | None = None
     plan: dict[str, Any] | None = None
+    preflight_block: dict[str, Any] | None = None
+    preflight_failed = False
+    render_started = False
     try:
         out_fps: float | None = None
         if out_fps_str is not None and out_fps_str.strip().lower() != "auto":
@@ -2843,72 +2997,131 @@ def render(
                 {"start": s, "end": e, "text": t}
                 for t, s, e in zip(sub_texts, sub_starts, sub_ends, strict=True)
             ]
+        dry_kwargs: dict[str, Any] = {
+            "transition_duration": transition_duration,
+            "out_fps": out_fps,
+            "fps_compensate": fps_compensate,
+            "music": music_path,
+            "snap_beats": snap_beats,
+            "snap_motion": snap_motion,
+            "music_start": music_start,
+            "music_volume": volume_spec,
+            "music_replace": music_replace,
+            "music_duck": music_duck,
+            "music_duck_db": duck_db_val,
+            "target_lufs": target_lufs_val,
+            "audio_normalize": audio_normalize,
+            "plan_path": plan_file,
+            "subtitle_files": sub_files,
+            "subtitle_cues": sub_cues,
+            "subtitle_style": sub_patch,
+        }
         if dry_run:
-            report = dry_run_plan(
-                ws,
-                plan,
-                out_path,
-                transition_duration=transition_duration,
-                out_fps=out_fps,
-                fps_compensate=fps_compensate,
-                music=music_path,
-                snap_beats=snap_beats,
-                snap_motion=snap_motion,
-                music_start=music_start,
-                music_volume=volume_spec,
-                music_replace=music_replace,
-                music_duck=music_duck,
-                music_duck_db=duck_db_val,
-                audio_normalize=audio_normalize,
-                plan_path=plan_file,
-                subtitle_files=sub_files,
-                subtitle_cues=sub_cues,
-                subtitle_style=sub_patch,
-            )
+            report = dry_run_plan(ws, plan, out_path, **dry_kwargs)
+            if preflight:
+                preflight_block = build_preflight(
+                    plan, plan_file, report, ws=ws
+                )
+                report["preflight"] = preflight_block
+                if not preflight_block["ok"]:
+                    report["ok"] = False
+                    existing_errors = {str(e) for e in report.get("errors") or []}
+                    for err in preflight_block.get("errors") or []:
+                        if str(err) not in existing_errors:
+                            report.setdefault("errors", []).append(str(err))
             if report["ok"] and plan is not None:
                 snap = _auto_snapshot(ws, plan, plan_file, "render --dry-run")
                 if snap is not None:
                     report["plan_snapshot"] = _snapshot_brief(snap)
         else:
-            made = render_plan(
-                ws,
-                plan,
-                out_path,
-                transition_duration=transition_duration,
-                snap_beats=snap_beats,
-                snap_motion=snap_motion,
-                out_fps=out_fps,
-                fps_compensate=fps_compensate,
-                music=music_path,
-                music_volume=volume_spec,
-                music_fade_in=music_fade_in,
-                music_fade_out=music_fade_out,
-                music_start=music_start,
-                music_replace=music_replace,
-                music_duck=music_duck,
-                music_duck_db=duck_db_val,
-                audio_normalize=audio_normalize,
-                plan_path=plan_file,
-                progress=progress,
-                subtitle_files=sub_files,
-                subtitle_cues=sub_cues,
-                subtitle_style=sub_patch,
-            )
+            if preflight:
+                dry_probe = dry_run_plan(ws, plan, out_path, **dry_kwargs)
+                preflight_block = build_preflight(plan, plan_file, dry_probe, ws=ws)
+                if not preflight_block["ok"]:
+                    preflight_failed = True
+            if not preflight_failed:
+                render_started = True
+                made = render_plan(
+                    ws,
+                    plan,
+                    out_path,
+                    transition_duration=transition_duration,
+                    snap_beats=snap_beats,
+                    snap_motion=snap_motion,
+                    out_fps=out_fps,
+                    fps_compensate=fps_compensate,
+                    music=music_path,
+                    music_volume=volume_spec,
+                    music_fade_in=music_fade_in,
+                    music_fade_out=music_fade_out,
+                    music_start=music_start,
+                    music_replace=music_replace,
+                    music_duck=music_duck,
+                    music_duck_db=duck_db_val,
+                    target_lufs=target_lufs_val,
+                    audio_normalize=audio_normalize,
+                    plan_path=plan_file,
+                    progress=progress,
+                    subtitle_files=sub_files,
+                    subtitle_cues=sub_cues,
+                    subtitle_style=sub_patch,
+                )
+    except typer.Exit:
+        raise
     except Exception as e:
+        if preflight and not render_started:
+            progress.finish("预检未通过")
+            _emit_preflight_failure(
+                build_preflight_error(str(e)),
+                as_json=as_json,
+                brief=brief,
+                fields=fields,
+            )
+            raise typer.Exit(3) from e
         progress.finish("渲染中断")
         typer.secho(f"渲染失败：{e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1) from e
+    if preflight_failed:
+        progress.finish("预检未通过")
+        assert preflight_block is not None
+        _emit_preflight_failure(
+            preflight_block, as_json=as_json, brief=brief, fields=fields
+        )
+        raise typer.Exit(3)
     if report is not None:
+        if brief:
+            if as_json:
+                from cutlens.agentout import build_render_dry_brief
+
+                brief_payload = build_render_dry_brief(report)
+                if preflight_block is not None:
+                    brief_payload["preflight"] = preflight_block
+                _emit_json(brief_payload, fields)
+            else:
+                from cutlens.agentout import format_render_dry_brief_text
+
+                typer.echo(format_render_dry_brief_text(report))
+                if preflight_block is not None:
+                    typer.echo(format_preflight_text(preflight_block))
+            if preflight_block is not None and not preflight_block["ok"]:
+                raise typer.Exit(3)
+            if not report["ok"]:
+                raise typer.Exit(1)
+            return
         if as_json:
             _emit_json({"schema_version": 1, **report}, fields)
         else:
             typer.echo(format_dry_run(report))
+            if preflight_block is not None:
+                typer.echo(format_preflight_text(preflight_block))
             snap_info = report.get("plan_snapshot")
             if isinstance(snap_info, dict):
                 typer.echo(
                     f"plan 快照：{snap_info['rev']}（{snap_info['segment_count']} 段；"
                     f"改完用 cutlens plan diff {plan_file} --against last）"
                 )
+        if preflight_block is not None and not preflight_block["ok"]:
+            raise typer.Exit(3)
         if not report["ok"]:
             raise typer.Exit(1)
         return
@@ -2918,23 +3131,34 @@ def render(
     snap = (
         _auto_snapshot(ws, plan, plan_file, "render") if plan is not None else None
     )
+    verify_block: dict[str, Any] | None = None
+    if verify:
+        verify_block = run_verify(made, ws=ws, plan=plan)
+    verify_failed = bool(verify_block and verify_block.get("failed"))
     if as_json:
         from cutlens.video import probe_video
 
         info = probe_video(made)
         payload = {
             "schema_version": 1,
-            "ok": True,
+            "ok": not verify_failed,
             "output": str(made.resolve()),
             "duration": round(info.duration, 3),
             "fps": round(info.fps, 3),
         }
+        if preflight_block is not None:
+            payload["preflight"] = preflight_block
+        if verify_block is not None:
+            payload["verify"] = verify_block
         if snap is not None:
             payload["plan_snapshot"] = _snapshot_brief(snap)
+        brief_cuts: dict[str, Any] = {}
         cuts_candidate = Path(str(made) + ".cuts.json")
         if cuts_candidate.is_file():
             try:
                 cuts_data = json.loads(cuts_candidate.read_text(encoding="utf-8"))
+                if isinstance(cuts_data, dict):
+                    brief_cuts = cuts_data
                 payload["cuts_file"] = str(cuts_candidate.resolve())
                 payload["fps_compensate"] = bool(cuts_data.get("fps_compensate"))
                 payload["cuts_fixed"] = int(cuts_data.get("cuts_fixed") or 0)
@@ -2952,6 +3176,20 @@ def render(
                     payload["computed_gain_db"] = m_info.get("computed_gain_db")
                     payload["original_lufs"] = m_info.get("original_lufs")
                     payload["music_lufs"] = m_info.get("music_lufs")
+                    payload["music_duck_effective_db"] = m_info.get(
+                        "duck_effective_db"
+                    )
+                a_info = cuts_data.get("audio")
+                if isinstance(a_info, dict):
+                    payload["audio"] = a_info
+                    payload["target_lufs"] = a_info.get("target_lufs")
+                    payload["measured_lufs_before"] = a_info.get(
+                        "measured_lufs_before"
+                    )
+                    payload["measured_lufs_after"] = a_info.get(
+                        "measured_lufs_after"
+                    )
+                    payload["true_peak_db"] = a_info.get("true_peak_db")
                 sub_info = cuts_data.get("subtitles")
                 if isinstance(sub_info, dict):
                     payload["subtitles"] = {
@@ -2964,7 +3202,58 @@ def render(
                     }
             except (OSError, ValueError):
                 pass
-        _emit_json(payload, fields)
+        if brief:
+            from cutlens.agentout import build_render_brief
+
+            brief_payload = build_render_brief(payload, brief_cuts)
+            if preflight_block is not None:
+                brief_payload["preflight"] = preflight_block
+            if verify_block is not None:
+                brief_payload["verify"] = verify_block
+            _emit_json(brief_payload, fields)
+        else:
+            _emit_json(payload, fields)
+        if verify_failed:
+            raise typer.Exit(3)
+        return
+    if brief:
+        from cutlens.agentout import format_render_brief_text
+        from cutlens.video import probe_video
+
+        try:
+            brief_duration = round(probe_video(made).duration, 3)
+        except Exception:  # noqa: BLE001 - brief 摘要不能因探针失败拖垮成片回执
+            brief_duration = 0.0
+        brief_cuts_text: dict[str, Any] = {}
+        cuts_brief_path = Path(str(made) + ".cuts.json")
+        if cuts_brief_path.is_file():
+            try:
+                parsed_cuts = json.loads(cuts_brief_path.read_text(encoding="utf-8"))
+                if isinstance(parsed_cuts, dict):
+                    brief_cuts_text = parsed_cuts
+            except (OSError, ValueError):
+                brief_cuts_text = {}
+        sub_brief = brief_cuts_text.get("subtitles")
+        warn_count = (
+            len(sub_brief.get("warnings") or [])
+            if isinstance(sub_brief, dict)
+            else 0
+        )
+        typer.echo(
+            format_render_brief_text(
+                ok=not verify_failed,
+                output=str(made.resolve()),
+                duration=brief_duration,
+                segment_count=len((plan or {}).get("segments") or []),
+                warnings=warn_count,
+            )
+        )
+        if preflight_block is not None:
+            typer.echo(format_preflight_text(preflight_block))
+        if verify_block is not None:
+            typer.echo(format_verify_text(verify_block))
+        if verify_failed:
+            raise typer.Exit(3)
         return
     typer.secho(f"成片：{made.resolve()}", fg=typer.colors.GREEN)
     cuts_candidate = Path(str(made) + ".cuts.json")
@@ -2990,9 +3279,27 @@ def render(
         )
         if m_dict.get("duck"):
             bgm_line += f"，duck {float(m_dict.get('duck_db') or 0):g}dB"
+            eff = m_dict.get("duck_effective_db")
+            if eff is not None:
+                bgm_line += f"（实际≈{float(eff):.1f}dB）"
         elif m_dict.get("duck_requested") and m_dict.get("duck_skipped_reason"):
             bgm_line += f"，duck 跳过（{m_dict['duck_skipped_reason']}）"
         typer.echo(bgm_line + "）")
+    a_dict = cuts_data_nj.get("audio")
+    if isinstance(a_dict, dict) and a_dict.get("target_lufs") is not None:
+        tgt_l = float(a_dict["target_lufs"])
+        if a_dict.get("skipped_reason"):
+            typer.echo(f"响度目标：{tgt_l:g} LUFS 跳过（{a_dict['skipped_reason']}）")
+        else:
+            b_l = a_dict.get("measured_lufs_before")
+            a_l = a_dict.get("measured_lufs_after")
+            tp_l = a_dict.get("true_peak_db")
+            typer.echo(
+                f"响度目标：{tgt_l:g} LUFS（实测 "
+                f"{float(b_l):.2f} → {float(a_l):.2f} LUFS"
+                + (f"，真峰值 {float(tp_l):.2f} dBTP" if tp_l is not None else "")
+                + "）"
+            )
     if cuts_data_nj:
         try:
             cuts_data = cuts_data_nj
@@ -3030,6 +3337,12 @@ def render(
             f"plan 快照：{snap['rev']}（{snap['segment_count']} 段；"
             f"改完用 cutlens plan diff {plan_file} --against last）"
         )
+    if preflight_block is not None:
+        typer.echo(format_preflight_text(preflight_block))
+    if verify_block is not None:
+        typer.echo(format_verify_text(verify_block))
+    if verify_failed:
+        raise typer.Exit(3)
 
 
 @app.command()
@@ -3878,6 +4191,58 @@ def status(
         )
     typer.echo(f"  事件   {events}")
     typer.echo(f"  下一步 {hint}")
+
+
+@app.command()
+def explain(
+    topic: Annotated[
+        str | None,
+        typer.Argument(
+            help="主题名（如 plan/fade/transitions/mask_focus/planar_replace/music/qc/"
+            "subtitles/matte/repeats/plan_diff/fields；省略或 --list 列出全部）"
+        ),
+    ] = None,
+    list_topics: Annotated[
+        bool,
+        typer.Option("--list", help="列出全部主题与一行说明（纯开关）"),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help='输出 JSON：{"ok":true,"topic":...,"text":...} 或 {"ok":true,"topics":[{name,summary}]}（纯开关）',
+        ),
+    ] = False,
+) -> None:
+    r"""紧凑参数参考：按主题查真实参数名/默认值/示例，省去读大段 help 的 token。
+
+    示例：cutlens explain --list
+    示例：cutlens explain plan
+    示例：cutlens explain --list --json
+    示例：cutlens explain qc --json
+    """
+    from cutlens.explain import format_topic_list, get_topic, topic_details, topic_names
+
+    if list_topics or topic is None:
+        if as_json:
+            _emit_json({"ok": True, "topics": topic_details()})
+        else:
+            typer.echo(format_topic_list())
+        return
+    detail = get_topic(topic)
+    if detail is None:
+        names = "、".join(topic_names())
+        message = f"未知主题：{topic}"
+        hint = f"可用主题：{names}；或运行 cutlens explain --list"
+        if as_json:
+            _emit_json_error("EXPLAIN_UNKNOWN_TOPIC", message, hint)
+        else:
+            typer.secho(f"{message}（{hint}）", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
+    if as_json:
+        _emit_json({"ok": True, "topic": detail["topic"], "text": detail["text"]})
+    else:
+        typer.echo(detail["text"])
 
 
 result_app = typer.Typer(

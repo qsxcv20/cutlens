@@ -27,7 +27,16 @@ SEGMENT_KEYS = (
     "effects",
     "matte",
 )
-GLOBAL_KEYS = ("video", "intent", "style", "fade_out", "black_tail", "subtitles")
+GLOBAL_KEYS = (
+    "video",
+    "intent",
+    "style",
+    "fade_in",
+    "black_head",
+    "fade_out",
+    "black_tail",
+    "subtitles",
+)
 
 _SAVE_HINT = "先留一个快照：cutlens render <plan.json> --dry-run -w <ws> 或 cutlens plan snapshot <plan.json> -w <ws>"
 _RESAVE_HINT = "重新保存快照：cutlens plan snapshot <plan.json> -w <ws>"
@@ -128,10 +137,14 @@ def normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
         black_tail = _numeric(0.5 if fade_out > 0 else 0.0, 0.0)
     else:
         black_tail = _numeric(plan.get("black_tail"), 0.0)
+    fade_in = _numeric(plan.get("fade_in"), 0.0)
+    black_head = _numeric(plan.get("black_head"), 0.0)
     return {
         "video": video,
         "intent": str(plan.get("intent") or "").strip(),
         "style": style,
+        "fade_in": fade_in,
+        "black_head": black_head,
         "fade_out": fade_out,
         "black_tail": black_tail,
         "subtitles": _norm_value(sub_raw) if sub_raw is not None else None,
@@ -244,7 +257,8 @@ def _segment_timings(norm_plan: dict[str, Any]) -> list[dict[str, float]]:
     segs = norm_plan["segments"]
     overlaps = [_transition_overlap(seg) for seg in segs]
     timings: list[dict[str, float]] = []
-    cursor = 0.0
+    # 片头纯黑/静音段：整条内容时间线（含段区间/重叠/总时长）整体后移 black_head
+    cursor = max(0.0, _numeric(norm_plan.get("black_head"), 0.0))
     for i, seg in enumerate(segs):
         start = _numeric(seg.get("start_t"), 0.0)
         end = _numeric(seg.get("end_t"), 0.0)
@@ -270,7 +284,11 @@ def _segment_timings(norm_plan: dict[str, Any]) -> list[dict[str, float]]:
 
 
 def _film_duration(norm_plan: dict[str, Any], timings: list[dict[str, float]]) -> float:
-    base = timings[-1]["film_end"] if timings else 0.0
+    base = (
+        timings[-1]["film_end"]
+        if timings
+        else max(0.0, _numeric(norm_plan.get("black_head"), 0.0))
+    )
     return _r3(base + _numeric(norm_plan.get("black_tail"), 0.0))
 
 
@@ -455,6 +473,16 @@ def diff_plan(old_plan: dict[str, Any], new_plan: dict[str, Any]) -> dict[str, A
         field = str(change["field"])
         if field == "black_tail":
             spans.append((min(old_total, new_total), max_total))
+        elif field == "black_head":
+            head = min(_numeric(change["old"]), _numeric(change["new"]))
+            spans.append((max(0.0, head), max_total))
+        elif field == "fade_in":
+            head = min(
+                _numeric(old_norm.get("black_head"), 0.0),
+                _numeric(new_norm.get("black_head"), 0.0),
+            )
+            fade = max(_numeric(change["old"]), _numeric(change["new"]))
+            spans.append((max(0.0, head), min(max_total, head + fade)))
         elif field == "fade_out":
             tail = max(_numeric(change["old"]), _numeric(change["new"]))
             spans.append((max(0.0, old_total - tail), old_total))
@@ -645,7 +673,14 @@ def _parse_snapshot_file(path: Path) -> dict[str, Any]:
             "SNAPSHOT_INVALID", f"快照内 plan 无效：{e.message}", _RESAVE_HINT
         ) from e
     sid = str(data.get("snapshot") or path.stem)
-    if sid != path.stem or _sha256(canonical_json(norm)) != sid:
+    hash_ok = _sha256(canonical_json(norm)) == sid
+    if not hash_ok and "fade_in" not in plan_raw and "black_head" not in plan_raw:
+        # 兼容旧版（无 fade_in/black_head 字段）存的快照：按其原规范化口径复核 id
+        legacy_norm = {
+            k: v for k, v in norm.items() if k not in ("fade_in", "black_head")
+        }
+        hash_ok = _sha256(canonical_json(legacy_norm)) == sid
+    if sid != path.stem or not hash_ok:
         raise PlansnapError(
             "SNAPSHOT_INVALID",
             f"快照内容与 id 不一致（可能被改动）：{path.name}",

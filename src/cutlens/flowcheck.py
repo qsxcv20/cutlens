@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import subprocess
 import wave
 from pathlib import Path
@@ -90,8 +91,39 @@ def flow_check(
                 parts = data.get("parts")
             except (OSError, ValueError):
                 seams = None
+        def _plan_sec(key: str) -> float:
+            raw = plan.get(key, 0) if isinstance(plan, dict) else 0
+            if raw in (None, "") or isinstance(raw, bool):
+                return 0.0
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                return 0.0
+            return val if math.isfinite(val) and val > 0 else 0.0
+
+        fade_in_sec = _plan_sec("fade_in")
+        black_head_plan = _plan_sec("black_head")
+        head_black_dur = 0.0
+        if parts:
+            for p in parts:
+                if not isinstance(p, dict):
+                    continue
+                if str(p.get("type", "")) == "black":
+                    head_black_dur += float(p.get("dur", 0.0) or 0.0)
+                else:
+                    break
+        else:
+            head_black_dur = black_head_plan
+        opening_end = head_black_dur + fade_in_sec
+        # 片头 black_head/fade_in 是合法开场：淡入窗口 + 取样窗内不做剪点跳变判定
+        opening_guard = (
+            opening_end + 0.35 if (head_black_dur > 0 or fade_in_sec > 0) else 0.0
+        )
         has_transitions = any(s.get("transition_after") for s in segs[:-1]) or bool(
-            plan.get("fade_out") or plan.get("black_tail")
+            plan.get("fade_in")
+            or plan.get("black_head")
+            or plan.get("fade_out")
+            or plan.get("black_tail")
         )
         has_overlap_parts = bool(parts) and any(
             isinstance(p, dict) and p.get("type") == "overlap" for p in parts
@@ -107,7 +139,7 @@ def flow_check(
                     seg_out_spans.append((acc_parts, acc_parts + dur_p))
                 acc_parts += dur_p
         else:
-            acc_plain = 0.0
+            acc_plain = head_black_dur
             for s in segs:
                 dur_plain = float(s["end_t"]) - float(s["start_t"])
                 seg_out_spans.append((acc_plain, acc_plain + dur_plain))
@@ -133,6 +165,8 @@ def flow_check(
 
         def _check_seam(boundary: float, left: float, right: float) -> None:
             nonlocal score
+            if opening_guard > 0 and boundary < opening_guard - 1e-9:
+                return
             if left < 0 or right < 0:
                 return
             left_silent = left < A1_SILENCE_RMS
@@ -223,7 +257,7 @@ def flow_check(
                         _rms_at(rendered, out_right + 0.05),
                     )
         else:
-            acc = 0.0
+            acc = head_black_dur
             for i in range(len(segs) - 1):
                 acc += float(segs[i]["end_t"]) - float(segs[i]["start_t"])
                 _check_seam(

@@ -17,11 +17,15 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from cutlens import fxrender
 from cutlens.assets import get_asset
@@ -64,7 +68,7 @@ class PlanError(ValueError):
 
 
 class MusicOptionError(PlanError):
-    """--music-volume / --music-duck-db 参数非法（带结构化 code/message/hint）。"""
+    """音频选项参数非法（--music-volume / --music-duck-db / --target-lufs）。"""
 
     def __init__(self, code: str, message: str, hint: str = "") -> None:
         super().__init__(message)
@@ -81,9 +85,19 @@ MUSIC_AUTO_GAIN_DB_MAX = 40.0
 MUSIC_SILENCE_LUFS = -60.0
 MUSIC_DUCK_DEFAULT_DB = 8.0
 MUSIC_DUCK_MAX_DB = 30.0
-MUSIC_DUCK_RATIO = 4.0
+MUSIC_DUCK_RATIO = 4.0  # 旧 sidechaincompress 参数（保留常量兼容导入）
 MUSIC_DUCK_ATTACK_MS = 20.0
-MUSIC_DUCK_RELEASE_MS = 250.0
+MUSIC_DUCK_RELEASE_MS = 150.0
+MUSIC_DUCK_FRAME_SEC = 0.02
+MUSIC_DUCK_GATE_RANGE_DB = 30.0
+MUSIC_DUCK_GATE_FLOOR_DB = -55.0
+AUDIO_SR = 44100
+TARGET_LUFS_MIN = -60.0
+TARGET_LUFS_MAX = 0.0
+TARGET_TRUE_PEAK_DB = -1.0
+TARGET_LIMITER_MARGIN_DB = 0.5
+TARGET_MAX_PASSES = 5
+TARGET_LUFS_TOLERANCE_LU = 1.0
 
 
 @dataclass
@@ -224,6 +238,8 @@ def _transparent_plan_problem(
     fade_out: float,
     black_tail: float,
     music: Path | None,
+    fade_in: float = 0.0,
+    black_head: float = 0.0,
 ) -> str | None:
     """透明通道导出限制检查；返回问题描述或 None（可直出）。"""
     trans = [i for i, kind in backgrounds if kind == "transparent"]
@@ -250,6 +266,10 @@ def _transparent_plan_problem(
         return "透明背景导出不支持淡出黑场（fade_out），会破坏透明通道；请设 fade_out=0"
     if black_tail > 0:
         return "透明背景导出不支持结尾黑屏（black_tail）；请设 black_tail=0"
+    if fade_in > 0:
+        return "透明背景导出不支持片头淡入（fade_in），会破坏透明通道；请设 fade_in=0"
+    if black_head > 0:
+        return "透明背景导出不支持片头黑屏（black_head）；请设 black_head=0"
     if music is not None:
         return "透明背景导出不支持混入配乐（BGM）；请去掉 --music 后再导出"
     return None
@@ -278,6 +298,9 @@ def _encode_matte_cmd(
     mask_start: float | None = None,
     subtitle_overlays: list[dict[str, Any]] | None = None,
     frames: int | None = None,
+    audio_out: Path | None = None,
+    fade_in: float = 0.0,
+    fade_in_offset: float = 0.0,
 ) -> list[str]:
     """带 AI 蒙版的片段：源 + alpha 蒙版 + 背景/透明 → alphamerge/overlay。
 
@@ -358,6 +381,14 @@ def _encode_matte_cmd(
         post = "setpts=PTS-STARTPTS"
     else:
         post = "setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.5"
+        if fade_in > 0 and fade_in_offset < fade_in and dur > 0:
+            if fade_in_offset > 1e-9:
+                post += (
+                    f",setpts=PTS+{fade_in_offset:.6f}/TB,"
+                    f"fade=t=in:st=0:d={fade_in:.6f},setpts=PTS-STARTPTS"
+                )
+            else:
+                post += f",fade=t=in:st=0:d={fade_in:.6f}"
         if fade_out > 0:
             d = min(fade_out, dur)
             st = max(0.0, dur - d)
@@ -460,9 +491,42 @@ def _encode_matte_cmd(
         fc,
         "-map",
         f"[{vout_label}]",
-        "-map",
-        f"{audio_idx}:a:0",
     ]
+    if audio_out is not None and not transparent:
+        # 成片 matte part：视频与无损 PCM WAV 音轨分开输出（统一整片单次 AAC）
+        cmd += [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            *_vframe_args(frames),
+            "-t",
+            dur_text,
+            str(out),
+            "-map",
+            f"{audio_idx}:a:0",
+        ]
+        if af:
+            cmd += ["-af", af]
+        cmd += [
+            "-vn",
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-t",
+            dur_text,
+            str(audio_out),
+        ]
+        return cmd
+    cmd += ["-map", f"{audio_idx}:a:0"]
     if af:
         cmd += ["-af", af]
     if transparent:
@@ -553,6 +617,9 @@ def _encode_cmd(
     canvas: tuple[int, int] | None = None,
     fps: float = 30.0,
     frames: int | None = None,
+    audio_out: Path | None = None,
+    fade_in: float = 0.0,
+    fade_in_offset: float = 0.0,
 ) -> list[str]:
     ffmpeg, _ = require_ffmpeg()
     cmd = [
@@ -585,6 +652,15 @@ def _encode_cmd(
     if frames is not None and fps > 0:
         dur = float(frames) / float(fps)
     dur_text = f"{dur:.6f}" if frames is not None else f"{dur:.3f}"
+    if fade_in > 0 and fade_in_offset < fade_in and dur > 0:
+        # 片头淡入：按内容时间轴偏移 PTS 后再线性淡入，最后归零时间戳
+        if fade_in_offset > 1e-9:
+            vf += (
+                f",setpts=PTS+{fade_in_offset:.6f}/TB,"
+                f"fade=t=in:st=0:d={fade_in:.6f},setpts=PTS-STARTPTS"
+            )
+        else:
+            vf += f",fade=t=in:st=0:d={fade_in:.6f}"
     af_parts: list[str] = []
     if src_has_audio:
         af_parts.append("asetpts=PTS-STARTPTS")
@@ -604,6 +680,45 @@ def _encode_cmd(
         # 音频若比视频/片段短，静音补到 dur；输出 -t 统一截齐
         af_parts.append(f"apad=whole_dur={dur:.3f}")
     af = ",".join(af_parts)
+    if audio_out is not None:
+        # 成片 part：视频单独编码（无音轨），音频输出无损 PCM WAV，供整片统一拼接后
+        # 只做一次 AAC 编码，避免每段 AAC priming 在 concat 时逐段累积漂移。
+        cmd += [
+            "-map",
+            "0:v:0",
+            "-vf",
+            vf,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            *_vframe_args(frames),
+            "-t",
+            dur_text,
+            str(out),
+            "-map",
+            audio_map,
+        ]
+        if af:
+            cmd += ["-af", af]
+        cmd += [
+            "-vn",
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-t",
+            dur_text,
+            str(audio_out),
+        ]
+        return cmd
     cmd += [
         "-map",
         "0:v:0",
@@ -645,6 +760,118 @@ def _run(cmd: list[str], what: str) -> None:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"{what} 失败：{proc.stderr.strip()[:400]}")
+
+
+PART_AUDIO_SR = 44100
+PART_AUDIO_CHANNELS = 2
+PART_AUDIO_SAMPLE_BYTES = 2
+
+
+def _parse_plan_seconds(plan: dict[str, Any], key: str) -> float:
+    raw = plan.get(key, 0)
+    if raw is None or raw == "":
+        return 0.0
+    if isinstance(raw, bool):
+        raise PlanError(f"计划字段 {key} 必须是非负有限数字（秒），收到：{raw!r}")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as e:
+        raise PlanError(
+            f"计划字段 {key} 必须是非负有限数字（秒），收到：{raw!r}"
+        ) from e
+    if not math.isfinite(value) or value < 0:
+        raise PlanError(f"计划字段 {key} 必须是非负有限数字（秒），收到：{raw!r}")
+    return value
+
+
+def _stitch_part_audio(
+    part_wavs: list[Path],
+    frames: list[int],
+    fps: float,
+    out_path: Path,
+    *,
+    fade_in: float = 0.0,
+    content_start_frame: int = 0,
+) -> None:
+    """把各 part 的无损 PCM WAV 按帧网格精确拼接成整片音轨。
+
+    每段按累计帧边界换算目标样本数（round(累计帧 * SR / fps)），多退少补静音，
+    保证段间切点样本级对齐、不随段数漂移；并按内容时间轴对片头 fade_in 线性淡入。
+    """
+    if fps <= 0:
+        raise RuntimeError("音频拼接需要正帧率")
+    if len(part_wavs) != len(frames):
+        raise RuntimeError(f"音频片段数 {len(part_wavs)} ≠ 帧计划数 {len(frames)}")
+    sr = PART_AUDIO_SR
+    block = PART_AUDIO_CHANNELS * PART_AUDIO_SAMPLE_BYTES
+    fade_start = round(max(0, int(content_start_frame)) * sr / fps)
+    fade_len = round(fade_in * sr) if fade_in > 0 else 0
+    np = None
+    if fade_len > 0:
+        import numpy as _np
+
+        np = _np
+    out_pos = 0
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out_path), "wb") as wout:
+        wout.setnchannels(PART_AUDIO_CHANNELS)
+        wout.setsampwidth(PART_AUDIO_SAMPLE_BYTES)
+        wout.setframerate(sr)
+
+        def _write_raw(raw: bytes, n_frames: int) -> None:
+            nonlocal out_pos
+            if n_frames <= 0:
+                return
+            if fade_len > 0 and np is not None:
+                lo, hi = out_pos, out_pos + n_frames
+                if hi > fade_start and lo < fade_start + fade_len:
+                    arr = (
+                        np.frombuffer(raw, dtype="<i2")
+                        .astype(np.float32)
+                        .reshape(-1, PART_AUDIO_CHANNELS)
+                    )
+                    idx = np.arange(lo, hi, dtype=np.float32)
+                    gains = np.clip(
+                        (idx - fade_start) / float(fade_len), 0.0, 1.0
+                    )[:, None]
+                    arr = np.clip(np.rint(arr * gains), -32768, 32767).astype("<i2")
+                    raw = arr.tobytes()
+            wout.writeframes(raw)
+            out_pos += n_frames
+
+        prev_end = 0
+        cum_frames = 0
+        for wav_path, fr in zip(part_wavs, frames, strict=True):
+            cum_frames += max(0, int(fr))
+            target_end = round(cum_frames * sr / fps)
+            want = max(0, target_end - prev_end)
+            prev_end = target_end
+            if want <= 0:
+                continue
+            written = 0
+            if not wav_path.is_file():
+                raise RuntimeError(f"音频片段缺失：{wav_path}")
+            with wave.open(str(wav_path), "rb") as win:
+                if (
+                    win.getnchannels() != PART_AUDIO_CHANNELS
+                    or win.getsampwidth() != PART_AUDIO_SAMPLE_BYTES
+                    or win.getframerate() != sr
+                ):
+                    raise RuntimeError(
+                        "音频片段格式不一致（需 44100Hz/2ch/16bit）："
+                        f"{wav_path}"
+                    )
+                while written < want:
+                    chunk = win.readframes(min(65536, want - written))
+                    if not chunk:
+                        break
+                    n = len(chunk) // block
+                    if n <= 0:
+                        break
+                    _write_raw(chunk[: n * block], n)
+                    written += n
+            if written < want:
+                _write_raw(b"\x00" * ((want - written) * block), want - written)
 
 
 def parse_music_volume(value: float | str | None) -> float | str:
@@ -725,7 +952,49 @@ def resolve_music_duck(duck: bool | None, volume_spec: float | str) -> bool:
     return bool(duck)
 
 
+def normalize_target_lufs(value: float | str | None) -> float | None:
+    """--target-lufs：None→关闭；有限数字 -60..0 LUFS。非法抛 MusicOptionError。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        num = float("nan")
+    else:
+        try:
+            num = float(str(value).strip()) if isinstance(value, str) else float(value)
+        except (TypeError, ValueError):
+            raise MusicOptionError(
+                "TARGET_LUFS_INVALID",
+                f"--target-lufs 只接受 {TARGET_LUFS_MIN:g}..{TARGET_LUFS_MAX:g} 的数字，收到：{value!r}",
+                "例如 --target-lufs -16",
+            ) from None
+    if (
+        not math.isfinite(num)
+        or num < TARGET_LUFS_MIN
+        or num > TARGET_LUFS_MAX
+    ):
+        raise MusicOptionError(
+            "TARGET_LUFS_INVALID",
+            f"--target-lufs 超出范围 {TARGET_LUFS_MIN:g}..{TARGET_LUFS_MAX:g} LUFS：{value!r}",
+            "常用目标：-16（网络视频）/ -14（流媒体）/ -23（广播）；不传则保持原响度",
+        )
+    return float(num)
+
+
 _LUFS_RE = re.compile(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS")
+_TRUE_PEAK_RE = re.compile(
+    r"True peak:.*?Peak:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dBFS", re.DOTALL
+)
+
+
+def _parse_true_peak(stderr: str) -> float | None:
+    matches = _TRUE_PEAK_RE.findall(stderr or "")
+    if not matches:
+        return None
+    try:
+        val = float(matches[-1])
+    except ValueError:
+        return None
+    return None if not math.isfinite(val) else round(val, 2)
 
 
 def _parse_lufs(stderr: str) -> float | None:
@@ -778,6 +1047,327 @@ def measure_loudness_lufs(
     if val is None or val <= MUSIC_SILENCE_LUFS:
         return None
     return round(val, 2)
+
+
+def measure_loudness_peak(path: Path) -> tuple[float | None, float | None]:
+    """ffmpeg ebur128 实测 (综合响度 LUFS, 真峰值 dBTP)；无音轨/失败返回 (None, None)。"""
+    ffmpeg, _ = require_ffmpeg()
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            str(path),
+            "-vn",
+            "-af",
+            (
+                "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                "ebur128=peak=true:framelog=quiet"
+            ),
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None, None
+    val = _parse_lufs(proc.stderr)
+    lufs = round(val, 2) if val is not None else None
+    return lufs, _parse_true_peak(proc.stderr)
+
+
+def _decode_pcm_f32(
+    path: Path, *, audio_filter: str | None = None
+) -> np.ndarray | None:
+    """解码成 44.1k 立体声 float32 PCM（shape n×2）；无音轨/失败返回 None。"""
+    ffmpeg, _ = require_ffmpeg()
+    af = audio_filter or (
+        "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
+    )
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(path),
+            "-vn",
+            "-af",
+            af,
+            "-f",
+            "f32le",
+            "-ac",
+            "2",
+            "-ar",
+            str(AUDIO_SR),
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0 or len(proc.stdout) < 8:
+        return None
+    arr = np.frombuffer(proc.stdout, dtype="<f4")
+    n = (arr.size // 2) * 2
+    if n <= 0:
+        return None
+    return arr[:n].reshape(-1, 2).astype(np.float32, copy=True)
+
+
+def _fit_pcm(pcm: np.ndarray, n_samples: int) -> np.ndarray:
+    if pcm.shape[0] == n_samples:
+        return pcm
+    if pcm.shape[0] > n_samples:
+        return pcm[:n_samples]
+    pad = np.zeros((n_samples - pcm.shape[0], pcm.shape[1]), dtype=pcm.dtype)
+    return np.concatenate([pcm, pad], axis=0)
+
+
+def _duck_gain_curve(
+    original_pcm: np.ndarray | None,
+    n_samples: int,
+    duck_db: float,
+    *,
+    sr: int = AUDIO_SR,
+) -> tuple[np.ndarray, float | None, np.ndarray]:
+    """基于原声短时 RMS 包络生成 BGM 增益自动化（确定性、样本级）。
+
+    门限按原声响段（p99）自适应下探 30dB 并设 -55dBFS 地板：有声段目标增益
+    恰为 -duck_db、静音段 0dB；攻击/释放一阶平滑避免咔哒。原声无法解码时
+    退化为全程固定 -duck_db。返回 (gain_lin[n_samples], gate_threshold_db, active)。
+    """
+    hop = max(1, round(sr * MUSIC_DUCK_FRAME_SEC))
+    n_frames = max(1, math.ceil(n_samples / hop))
+    if original_pcm is None or original_pcm.size == 0:
+        gain_lin = np.full(
+            n_samples, 10.0 ** (-float(duck_db) / 20.0), dtype=np.float32
+        )
+        return gain_lin, None, np.ones(n_frames, dtype=bool)
+    mono = original_pcm.astype(np.float64)
+    if mono.ndim == 2:
+        mono = mono.mean(axis=1)
+    total = n_frames * hop
+    if mono.size < total:
+        mono = np.pad(mono, (0, total - mono.size))
+    else:
+        mono = mono[:total]
+    frames = mono.reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1) + 1e-12)
+    db = 20.0 * np.log10(np.maximum(rms, 1e-6))
+    ref = float(np.percentile(db, 99.0))
+    threshold = max(MUSIC_DUCK_GATE_FLOOR_DB, ref - MUSIC_DUCK_GATE_RANGE_DB)
+    active = db >= threshold
+    target = np.where(active, -float(duck_db), 0.0)
+    frame_sec = hop / float(sr)
+    attack = max(1e-6, MUSIC_DUCK_ATTACK_MS / 1000.0)
+    release = max(1e-6, MUSIC_DUCK_RELEASE_MS / 1000.0)
+    a_coef = 1.0 - math.exp(-frame_sec / attack)
+    r_coef = 1.0 - math.exp(-frame_sec / release)
+    g_db = np.empty(n_frames, dtype=np.float64)
+    state = 0.0
+    for i in range(n_frames):
+        tgt = float(target[i])
+        coef = a_coef if tgt < state else r_coef
+        state += coef * (tgt - state)
+        g_db[i] = state
+    centers = (np.arange(n_frames, dtype=np.float64) + 0.5) * hop
+    sample_idx = np.arange(n_samples, dtype=np.float64)
+    g_db_samples = np.interp(sample_idx, centers, g_db)
+    gain_lin = np.power(10.0, g_db_samples / 20.0).astype(np.float32)
+    return gain_lin, round(threshold, 2), active
+
+
+def _duck_effective_db(
+    bgm_pcm: np.ndarray | None,
+    gain_lin: np.ndarray,
+    active: np.ndarray | None,
+    *,
+    sr: int = AUDIO_SR,
+) -> float | None:
+    """按 BGM 能量加权实测有声段的平均压低量（dB），写入 duck_effective_db。"""
+    if bgm_pcm is None or active is None or not bool(active.any()):
+        return None
+    hop = max(1, round(sr * MUSIC_DUCK_FRAME_SEC))
+    n = min(bgm_pcm.shape[0], gain_lin.shape[0])
+    if n <= 0:
+        return None
+    b = bgm_pcm[:n].astype(np.float64)
+    if b.ndim == 2:
+        b = b.mean(axis=1)
+    g = gain_lin[:n].astype(np.float64)
+    frame_idx = np.minimum(np.arange(n) // hop, active.size - 1)
+    mask = active[frame_idx]
+    if not bool(mask.any()):
+        return None
+    w = b[mask] ** 2
+    num = float(w.sum())
+    den = float((w * (g[mask] ** 2)).sum())
+    if num <= 1e-12 or den <= 1e-18:
+        return None
+    return round(10.0 * math.log10(num / den), 2)
+
+
+def _apply_target_lufs(out_path: Path, target_lufs: float | None) -> dict[str, Any]:
+    """终混响度目标：实测 before → 增益 + 真峰值限幅编码 → 复测校正（≤5 遍）。
+
+    返回写入 cuts.json/事件的音频信息块；target_lufs=None 时不触碰成片。
+    hit_target=实测是否落在目标 ±TARGET_LUFS_TOLERANCE_LU 内；residual_lu=实测−目标
+    （负=偏小）；未达标（受真峰值限幅限制）时 warning 给出残差与原因。
+    """
+    block: dict[str, Any] = {
+        "enabled": target_lufs is not None,
+        "target_lufs": round(float(target_lufs), 2) if target_lufs is not None else None,
+        "measured_lufs_before": None,
+        "measured_lufs_after": None,
+        "true_peak_db": None,
+        "gain_db": None,
+        "limiter_db": None,
+        "limited": False,
+        "passes": 0,
+        "hit_target": False,
+        "residual_lu": None,
+        "warning": None,
+        "skipped_reason": None,
+    }
+    if target_lufs is None:
+        return block
+    if not out_path.is_file() or not _probe_has_audio(out_path):
+        block["skipped_reason"] = "no_audio（成片无音轨，跳过响度目标对齐）"
+        return block
+    before_lufs, before_tp = measure_loudness_peak(out_path)
+    if before_lufs is None or before_lufs <= MUSIC_SILENCE_LUFS:
+        block["measured_lufs_before"] = before_lufs
+        block["skipped_reason"] = "silent_audio（成片静音/不可测，跳过响度目标对齐）"
+        return block
+    block["measured_lufs_before"] = round(float(before_lufs), 2)
+    ffmpeg, _ = require_ffmpeg()
+    tmp = out_path.with_name(f"{out_path.stem}_lufs{out_path.suffix}")
+    if out_path.suffix.lower() == ".webm":
+        audio_args = ["-c:a", "libopus", "-b:a", "160k", "-ac", "2"]
+    else:
+        audio_args = [
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            str(AUDIO_SR),
+            "-ac",
+            "2",
+        ]
+    gain_db = float(target_lufs) - float(before_lufs)
+    used_gain = gain_db
+    margin_db = TARGET_LIMITER_MARGIN_DB
+    last_lufs: float | None = None
+    last_tp: float | None = None
+    tried = 0
+    try:
+        for attempt in range(TARGET_MAX_PASSES):
+            tried = attempt + 1
+            used_gain = gain_db
+            limit_lin = 10.0 ** ((TARGET_TRUE_PEAK_DB - margin_db) / 20.0)
+            af = (
+                f"volume={used_gain:.4f}dB,"
+                f"alimiter=limit={limit_lin:.6f}:attack=5:release=50:"
+                "level=0:latency=1"
+            )
+            _run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(out_path),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0",
+                    "-c:v",
+                    "copy",
+                    "-af",
+                    af,
+                    *audio_args,
+                    str(tmp),
+                ],
+                "响度目标对齐",
+            )
+            after_lufs, after_tp = measure_loudness_peak(tmp)
+            if after_lufs is None:
+                break
+            last_lufs, last_tp = after_lufs, after_tp
+            lufs_err = float(target_lufs) - float(after_lufs)
+            tp_bad = after_tp is not None and after_tp > TARGET_TRUE_PEAK_DB + 1e-6
+            if not tp_bad and abs(lufs_err) <= 0.4:
+                break
+            if tp_bad and after_tp is not None:
+                margin_db += max(0.3, after_tp - TARGET_TRUE_PEAK_DB + 0.2)
+            if abs(lufs_err) > 0.1:
+                gain_db += lufs_err
+        if last_lufs is not None and tmp.is_file():
+            os.replace(tmp, out_path)
+            block["measured_lufs_after"] = round(float(last_lufs), 2)
+            block["true_peak_db"] = (
+                round(float(last_tp), 2)
+                if last_tp is not None and math.isfinite(last_tp)
+                else None
+            )
+            block["gain_db"] = round(used_gain, 2)
+            block["limiter_db"] = round(TARGET_TRUE_PEAK_DB - margin_db, 2)
+            predicted_peak = (
+                float(before_tp) + used_gain
+                if before_tp is not None and math.isfinite(before_tp)
+                else None
+            )
+            block["limited"] = bool(
+                predicted_peak is not None
+                and predicted_peak > TARGET_TRUE_PEAK_DB - margin_db
+            )
+            residual = round(float(last_lufs) - float(target_lufs), 2)
+            block["residual_lu"] = residual
+            block["hit_target"] = abs(residual) <= TARGET_LUFS_TOLERANCE_LU
+            if not block["hit_target"]:
+                block["warning"] = (
+                    f"响度目标未达标：实测 {float(last_lufs):.2f} LUFS，目标 "
+                    f"{float(target_lufs):g} LUFS，残差 {residual:+.2f} LU"
+                    f"（受真峰值 {TARGET_TRUE_PEAK_DB:.1f} dBTP 限幅限制，可能达不到目标）"
+                )
+            block["passes"] = tried
+        else:
+            block["skipped_reason"] = (
+                "loudness_align_failed（响度对齐后无法复测，已保留原音轨）"
+            )
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return block
+
+
+def _loudness_event_message(block: dict[str, Any]) -> str:
+    tgt = float(block.get("target_lufs") or 0.0)
+    if block.get("skipped_reason"):
+        return f"响度目标 {tgt:g} LUFS：跳过（{block['skipped_reason']}）"
+    tp = block.get("true_peak_db")
+    tp_text = f"{float(tp):.2f} dBTP" if tp is not None else "未知"
+    before = block.get("measured_lufs_before")
+    after = block.get("measured_lufs_after")
+    before_s = f"{float(before):.2f}" if before is not None else "-"
+    after_s = f"{float(after):.2f}" if after is not None else "-"
+    msg = (
+        f"响度目标 {tgt:g} LUFS：实测 {before_s} → {after_s} LUFS"
+        f"（真峰值 {tp_text}{'，已限幅' if block.get('limited') else ''}）"
+    )
+    if block.get("warning"):
+        msg += f" · 警告：{block['warning']}"
+    return msg
 
 
 def _estimate_original_lufs(
@@ -884,8 +1474,10 @@ def _music_audio_decision(
         else:
             duck_applied = True
             duck_threshold_db = round(
-                float(original_lufs)
-                - float(duck_db) * MUSIC_DUCK_RATIO / (MUSIC_DUCK_RATIO - 1.0),
+                max(
+                    MUSIC_DUCK_GATE_FLOOR_DB,
+                    float(original_lufs) - MUSIC_DUCK_GATE_RANGE_DB,
+                ),
                 2,
             )
     return {
@@ -898,6 +1490,7 @@ def _music_audio_decision(
         "duck_requested": bool(duck_requested),
         "duck": duck_applied,
         "duck_db": float(duck_db),
+        "duck_effective_db": round(float(duck_db), 2) if duck_applied else None,
         "duck_threshold_db": duck_threshold_db,
         "duck_skipped_reason": duck_skipped_reason,
     }
@@ -953,7 +1546,8 @@ def _apply_music(
 
     volume 只作用 BGM 轨（原声不动）；淡出锚定成片时长；BGM 不够长时静音补齐不循环。
     volume='auto' 时按 ebur128 实测原声/BGM 综合响度算增益（叠加=原声-8 LU，
-    替换=绝对目标 -16 LUFS）；duck 用原声作侧链（sidechaincompress）动态压低 BGM。
+    替换=绝对目标 -16 LUFS）；duck 基于原声短时 RMS 包络做平滑增益自动化（有声段
+    BGM 实际压低 ≈ duck_db，静音段回到原增益，原声轨不动）。
     返回写入 cuts.json / 事件的处理信息。
     """
     volume_spec = parse_music_volume(volume)
@@ -975,6 +1569,7 @@ def _apply_music(
         "duck_requested": duck_requested,
         "duck": False,
         "duck_db": duck_db_val,
+        "duck_effective_db": None,
         "duck_threshold_db": None,
         "duck_skipped_reason": None,
     }
@@ -1028,37 +1623,21 @@ def _apply_music(
     if fo > 0:
         chain.append(f"afade=t=out:st={dur - fo:.3f}:d={fo:.3f}")
     bgm_chain = "[1:a]" + ",".join(chain)
-    if replace:
-        fc = bgm_chain + "[bgm]"
-        amap = "[bgm]"
-    elif info["duck"]:
-        ratio = MUSIC_DUCK_RATIO
-        threshold_lin = max(
-            0.000976563,
-            min(1.0, 10.0 ** (float(info["duck_threshold_db"]) / 20.0)),
-        )
-        fc = (
-            bgm_chain
-            + "[bgm0];"
-            + "[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-            + f"apad=whole_dur={dur:.3f},atrim=start=0:end={dur:.3f},asplit=2[orig][sc];"
-            + f"[bgm0][sc]sidechaincompress=threshold={threshold_lin:.6f}:"
-            + f"ratio={ratio:g}:attack={MUSIC_DUCK_ATTACK_MS:g}:"
-            + f"release={MUSIC_DUCK_RELEASE_MS:g}:knee=2.5:makeup=1[bgm];"
-            + "[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
-        )
-        amap = "[aout]"
-    else:
-        fc = (
-            bgm_chain
-            + "[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
-        )
-        amap = "[aout]"
     ffmpeg, _ = require_ffmpeg()
     tmp = out_path.with_name(f"{out_path.stem}_music{out_path.suffix}")
+    raw_tmp: Path | None = None
     try:
-        _run(
-            [
+        if replace or not info["duck"]:
+            if replace:
+                fc = bgm_chain + "[bgm]"
+                amap = "[bgm]"
+            else:
+                fc = (
+                    bgm_chain
+                    + "[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+                )
+                amap = "[aout]"
+            cmd = [
                 ffmpeg,
                 "-hide_banner",
                 "-loglevel",
@@ -1081,19 +1660,83 @@ def _apply_music(
                 "-b:a",
                 "192k",
                 "-ar",
-                "44100",
+                str(AUDIO_SR),
                 "-ac",
                 "2",
                 "-t",
                 f"{dur:.3f}",
                 str(tmp),
-            ],
-            "BGM 混入",
-        )
+            ]
+        else:
+            bgm_pcm = _decode_pcm_f32(music, audio_filter=",".join(chain))
+            if bgm_pcm is None:
+                raise RuntimeError("BGM 解码失败，无法应用 duck")
+            n_samples = max(1, round(dur * AUDIO_SR))
+            bgm_pcm = _fit_pcm(bgm_pcm, n_samples)
+            original_pcm = _decode_pcm_f32(out_path)
+            if original_pcm is not None:
+                original_pcm = _fit_pcm(original_pcm, n_samples)
+            gain_lin, threshold_db, active = _duck_gain_curve(
+                original_pcm, n_samples, duck_db_val
+            )
+            info["duck_threshold_db"] = threshold_db
+            eff = _duck_effective_db(bgm_pcm, gain_lin, active)
+            info["duck_effective_db"] = (
+                eff if eff is not None else round(duck_db_val, 2)
+            )
+            ducked = (bgm_pcm * gain_lin[:, None]).astype("<f4")
+            raw_tmp = out_path.with_name(f"{out_path.stem}_music_duck.raw")
+            ducked.tofile(raw_tmp)
+            fc = (
+                "[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                f"apad=whole_dur={dur:.3f},atrim=start=0:end={dur:.3f}[orig];"
+                "[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                f"atrim=start=0:end={dur:.3f}[bgm];"
+                "[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+            )
+            cmd = [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(out_path),
+                "-f",
+                "f32le",
+                "-ar",
+                str(AUDIO_SR),
+                "-ac",
+                "2",
+                "-i",
+                str(raw_tmp),
+                "-filter_complex",
+                fc,
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                str(AUDIO_SR),
+                "-ac",
+                "2",
+                "-t",
+                f"{dur:.3f}",
+                str(tmp),
+            ]
+        _run(cmd, "BGM 混入")
         os.replace(tmp, out_path)
     finally:
         if tmp.exists():
             tmp.unlink()
+        if raw_tmp is not None and raw_tmp.exists():
+            raw_tmp.unlink()
     return info
 
 
@@ -1105,10 +1748,12 @@ def _snap_segments_to_film_beats(
     max_shift: float = 0.08,
     min_dur: float = 0.15,
     log: list[dict[str, Any]] | None = None,
+    start_time: float = 0.0,
 ) -> int:
     """把成片时间轴的剪口吸附到配乐节拍（--music 时替代源视频节拍）。
 
     只挪剪口两侧的相邻段入/出点；违例（段长过短/越界）则放弃该刀。返回吸附刀数；
+    start_time 为内容起点在成片时间轴上的偏移（plan.black_head），剪口按成片时间吸附；
     传入 log 时逐刀记录「原剪点 / 候选 / 吸附后 / 位移 / 状态」。
     """
     if not beats_film:
@@ -1116,7 +1761,7 @@ def _snap_segments_to_film_beats(
     from cutlens.beats import snap_time
 
     moved = 0
-    cursor = 0.0
+    cursor = max(0.0, float(start_time))
     n = len(segments)
     for i, seg in enumerate(segments):
         dur = seg.end_t - seg.start_t
@@ -1200,6 +1845,7 @@ def _apply_snapping(
     music: Path | None,
     music_start: float,
     fps: float = 30.0,
+    head_offset: float = 0.0,
 ) -> dict[str, Any]:
     """就地完成剪点吸附（配乐节拍 / 源节拍 / 静止点 + 首尾联动）。
 
@@ -1274,7 +1920,11 @@ def _apply_snapping(
 
         music_log: list[dict[str, Any]] = []
         moved = _snap_segments_to_film_beats(
-            segments, film_beats, _seg_src_duration, log=music_log
+            segments,
+            film_beats,
+            _seg_src_duration,
+            log=music_log,
+            start_time=head_offset,
         )
         snaps.extend(music_log)
         _emit_event(
@@ -1412,6 +2062,13 @@ def _clamp_segments(
             seg.end_t = info.duration
 
 
+def _rounded_head_black(black_head: float, fps: float) -> float:
+    """片头黑屏按帧取整后的时长（与黑头 part 实际帧数一致）；无黑头返回 0。"""
+    if black_head <= 0 or fps <= 0:
+        return 0.0
+    return max(1, round(black_head * fps)) / fps
+
+
 def _plan_frame_schedule(durations: list[float], fps: float, compensate: bool) -> list[int]:
     """给每个成片 part 分配整数帧数（每段至少 1 帧）。
 
@@ -1465,15 +2122,37 @@ def _plan_film_jobs(
     fps: float,
     compensate: bool,
     plan_dir: Path | None,
+    black_head: float = 0.0,
+    video_ids: list[str | None] | None = None,
 ) -> dict[str, Any]:
-    """统一成片编排：重叠转场/段内特效/旧版插入转场/黑尾 → jobs + parts + 元数据。
+    """统一成片编排：片头黑屏/重叠转场/段内特效/旧版插入转场/黑尾 → jobs + parts + 元数据。
 
     render_plan 与 dry_run_plan 共用这一份时间线分配（帧数、源时间窗口、转场重叠区间），
     保证 dry-run 预计时长/parts/剪点与实际成片 cuts.json 同源。
+    parts 携带 additive 源信息字段（seg: video_id/src_in/src_out；overlap/transition:
+    a_*/b_*；black: pos），供下游 qc 音频核对。
     """
     if fps <= 0:
         raise PlanError("成片帧率必须大于 0")
     n = len(segments)
+    resolved_video_ids: list[str | None] = [None] * n
+    if video_ids is not None:
+        for i in range(n):
+            if i < len(video_ids) and video_ids[i] is not None:
+                resolved_video_ids[i] = str(video_ids[i])
+    elif ws is not None:
+        try:
+            meta_index = FrameIndex(ws)
+            for i, seg in enumerate(segments):
+                key = seg.video or default_video_id
+                if not key:
+                    continue
+                try:
+                    resolved_video_ids[i] = meta_index.resolve_video(key)
+                except KeyError:
+                    resolved_video_ids[i] = None
+        except Exception:  # noqa: BLE001 - 元数据解析失败不阻断时间线规划
+            resolved_video_ids = [None] * n
     lengths = [max(0.0, s.end_t - s.start_t) for s in segments]
     main_durs: list[float] = []
     for i, seg in enumerate(segments):
@@ -1547,6 +2226,8 @@ def _plan_film_jobs(
     jobs: list[dict[str, Any]] = []
     legacy_assets: dict[int, Any] = {}
     missing_transitions: list[int] = []
+    if black_head > 0:
+        jobs.append({"type": "black", "pos": "head", "dur": black_head})
     for i, seg in enumerate(segments):
         eff = lengths[i]
         jobs.append({"type": "seg", "dur": main_durs[i], "seg_index": i})
@@ -1576,7 +2257,7 @@ def _plan_film_jobs(
                 legacy_assets[i] = None
                 missing_transitions.append(i)
     if black_tail > 0:
-        jobs.append({"type": "black", "dur": black_tail})
+        jobs.append({"type": "black", "pos": "tail", "dur": black_tail})
 
     requested: list[tuple[str, float]] = [(str(j["type"]), float(j["dur"])) for j in jobs]
     parts = _build_parts(requested, fps, compensate)
@@ -1720,6 +2401,38 @@ def _plan_film_jobs(
         j["effects_b"] = job_b["effects"]
         j["b_effect_offset"] = 0
         j["b_segment_frames"] = int(job_b.get("local_frames", 0))
+
+    # additive 源信息：供 qc 按成片 parts 对回源音频/源画面
+    for j, p in zip(jobs, parts, strict=True):
+        jtype = str(j["type"])
+        if jtype == "black":
+            p["pos"] = str(j.get("pos", "tail"))
+        elif jtype == "seg":
+            idx = int(j["seg_index"])
+            p["video_id"] = resolved_video_ids[idx] if 0 <= idx < n else None
+            p["src_in"] = round(float(j["src_start"]), 6)
+            p["src_out"] = round(float(j["src_end"]), 6)
+        elif jtype == "overlap":
+            a_idx = int(j["after_segment"])
+            b_idx = int(j["before_segment"])
+            fr_dur = int(j["frames"]) / fps
+            a_in = float(j["a_src_start"])
+            b_in = float(j["b_src_start"])
+            p["a_video_id"] = resolved_video_ids[a_idx] if 0 <= a_idx < n else None
+            p["a_src_in"] = round(a_in, 6)
+            p["a_src_out"] = round(a_in + fr_dur, 6)
+            p["b_video_id"] = resolved_video_ids[b_idx] if 0 <= b_idx < n else None
+            p["b_src_in"] = round(b_in, 6)
+            p["b_src_out"] = round(b_in + fr_dur, 6)
+        elif jtype == "transition":
+            asset = j.get("asset")
+            fr_dur = int(j["frames"]) / fps
+            p["a_video_id"] = str(getattr(asset, "id", "") or "") or None
+            p["a_src_in"] = 0.0
+            p["a_src_out"] = round(fr_dur, 6)
+            p["b_video_id"] = None
+            p["b_src_in"] = None
+            p["b_src_out"] = None
 
     return {
         "jobs": jobs,
@@ -1986,21 +2699,24 @@ def _build_cut_timeline(
     seg_no = 0
     fixed_count = 0
     for j in range(len(parts) - 1):
-        if parts[j]["type"] == "seg":
+        ptype = str(parts[j]["type"])
+        if ptype == "seg":
             seg_no += 1
         cum_frames += int(parts[j]["frames"])
         cum_req += float(requested[j][1])
         actual_exact = cum_frames / fps
         seams_out.append(round(actual_exact, 3))
         seams_planned.append(round(cum_req, 3))
-        delta_ms = round((actual_exact - cum_req) * 1000.0, 1)
-        abs_deltas.append(abs(actual_exact - cum_req))
-        comp_fixed = False
         if compensate:
             alt_cum += int(alt_frames[j])
-            if alt_cum != cum_frames:
-                comp_fixed = True
-                fixed_count += 1
+        if ptype == "black":
+            # 黑场结束边界不是内容硬切（此前会记成 segment:0 / after_type=black）
+            continue
+        delta_ms = round((actual_exact - cum_req) * 1000.0, 1)
+        abs_deltas.append(abs(actual_exact - cum_req))
+        comp_fixed = bool(compensate and alt_cum != cum_frames)
+        if comp_fixed:
+            fixed_count += 1
         nearest, beat_err = _nearest_beat(actual_exact, music_film_beats)
         if beat_err is not None:
             beat_errs.append(abs(beat_err))
@@ -2090,7 +2806,12 @@ AUDIO_NORM_RAMP_IN_SEC = 0.35
 AUDIO_NORM_RAMP_OUT_SEC = 0.45
 
 
-def _normalize_film_audio(out_path: Path, parts: list[dict[str, Any]]) -> int:
+def _normalize_film_audio(
+    audio_path: Path,
+    parts: list[dict[str, Any]],
+    *,
+    duration: float | None = None,
+) -> int:
     """跨段响度对齐（默认温和版）：只压较响一侧的接缝边界，不压整段/不碰 BGM。
 
     以 flow-check 同一套取样窗（接缝前 0.25s / 后段起点 +0.05s 起 0.25s）测两侧 RMS；
@@ -2098,6 +2819,7 @@ def _normalize_film_audio(out_path: Path, parts: list[dict[str, Any]]) -> int:
     - 右侧更响：段首压到目标并保持约 0.30s，再用 0.45s 缓升回原音量；
     - 左侧更响：接缝前 0.35s 缓降，窗口内保持到接缝。
     仅在原声轨上执行（在 BGM 混入/替换之前），所以 --music-replace 时 BGM 不被压。
+    成片管线里 audio_path 是拼接后的无损 WAV，输出仍为 PCM（不引入额外 AAC 代）。
     返回实际调整的接缝数。
     """
     from cutlens.flowcheck import _rms_at
@@ -2125,8 +2847,8 @@ def _normalize_film_audio(out_path: Path, parts: list[dict[str, Any]]) -> int:
             # 重叠窗已由转场合成 + 音频交叉淡化处理，跳过跨重叠的响度包络
             continue
         l0 = max(0.0, boundary - 0.3)
-        left = _rms_at(out_path, l0, 0.25)
-        right = _rms_at(out_path, next_start + 0.05, 0.25)
+        left = _rms_at(audio_path, l0, 0.25)
+        right = _rms_at(audio_path, next_start + 0.05, 0.25)
         if left <= 1e-5 or right <= 1e-5:
             continue
         ldb = 20 * math.log10(left)
@@ -2163,8 +2885,14 @@ def _normalize_film_audio(out_path: Path, parts: list[dict[str, Any]]) -> int:
             )
     expr = "pow(10,(" + "+".join(terms) + ")/20)"
     ffmpeg, _ = require_ffmpeg()
-    film_dur = probe_video(out_path).duration
-    tmp = out_path.with_name(f"{out_path.stem}_norm{out_path.suffix}")
+    if duration is not None:
+        film_dur = float(duration)
+    else:
+        try:
+            film_dur = probe_video(audio_path).duration
+        except Exception:  # noqa: BLE001 - WAV 无视频流时按段时长回退
+            film_dur = sum(max(0.0, float(p.get("dur") or 0.0)) for p in parts)
+    tmp = audio_path.with_name(f"{audio_path.stem}_norm{audio_path.suffix}")
     try:
         _run(
             [
@@ -2174,31 +2902,24 @@ def _normalize_film_audio(out_path: Path, parts: list[dict[str, Any]]) -> int:
                 "error",
                 "-y",
                 "-i",
-                str(out_path),
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a:0",
+                str(audio_path),
+                "-vn",
                 # asetnsamples=64：volume 的 eval=frame 每帧才取值，细帧才能让 50ms 级包络准确
                 "-af",
                 f"asetnsamples=n=64:p=0,volume=volume='{expr}':eval=frame",
-                "-c:v",
-                "copy",
                 "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
+                "pcm_s16le",
                 "-ar",
                 "44100",
                 "-ac",
                 "2",
                 "-t",
-                f"{film_dur:.3f}",
+                f"{film_dur:.6f}",
                 str(tmp),
             ],
             "响度均衡",
         )
-        os.replace(tmp, out_path)
+        os.replace(tmp, audio_path)
     finally:
         if tmp.exists():
             tmp.unlink()
@@ -2225,16 +2946,19 @@ def render_plan(
     music_duck_db: float | str | None = None,
     music_auto_gap_lu: float = MUSIC_AUTO_GAP_LU,
     music_auto_target_lufs: float = MUSIC_AUTO_REPLACE_LUFS,
+    target_lufs: float | str | None = None,
     audio_normalize: bool = True,
     plan_path: Path | None = None,
     progress: Progress | None = None,
     subtitle_files: list[Path] | None = None,
     subtitle_cues: list[dict[str, Any]] | None = None,
     subtitle_style: dict[str, Any] | None = None,
+    keep_work: bool = False,
 ) -> Path:
     volume_spec = parse_music_volume(music_volume)
     duck_db_val = normalize_music_duck_db(music_duck_db)
     duck_requested = resolve_music_duck(music_duck, volume_spec)
+    target_lufs_val = normalize_target_lufs(target_lufs)
     ws.ensure()
     conn = ws.connect()
     try:
@@ -2260,6 +2984,8 @@ def render_plan(
         intent = str(plan.get("intent", ""))
         fade_out = float(plan.get("fade_out", 0) or 0)
         black_tail = float(plan.get("black_tail", 0.5 if fade_out > 0 else 0) or 0)
+        fade_in = _parse_plan_seconds(plan, "fade_in")
+        black_head = _parse_plan_seconds(plan, "black_head")
         # 默认温和响度均衡只作用原声轨；--music-replace 时原声会被整轨丢弃，直接跳过、不压 BGM
         apply_norm = bool(audio_normalize) and not music_replace
         audio_norm_info: dict[str, Any] = {
@@ -2313,6 +3039,7 @@ def render_plan(
                 "intent": intent,
             },
         )
+        head_black = _rounded_head_black(black_head, render_fps)
         snap_info = _apply_snapping(
             ws,
             index,
@@ -2325,6 +3052,7 @@ def render_plan(
             music=music,
             music_start=music_start,
             fps=render_fps,
+            head_offset=head_black,
         )
         _clamp_segments(
             segments,
@@ -2333,16 +3061,6 @@ def render_plan(
             ev=ev,
         )
         plan_dir = plan_path.parent if plan_path is not None else None
-        film = _plan_film_jobs(
-            segments,
-            ws=ws,
-            default_video_id=default_video_id,
-            transition_duration=transition_duration,
-            black_tail=black_tail,
-            fps=render_fps,
-            compensate=compensate,
-            plan_dir=plan_dir,
-        )
         seg_video_ids: list[str | None] = []
         for seg in segments:
             seg_key = seg.video or default_video_id
@@ -2353,6 +3071,18 @@ def render_plan(
                 seg_video_ids.append(index.resolve_video(seg_key))
             except KeyError:
                 seg_video_ids.append(None)
+        film = _plan_film_jobs(
+            segments,
+            ws=ws,
+            default_video_id=default_video_id,
+            transition_duration=transition_duration,
+            black_tail=black_tail,
+            fps=render_fps,
+            compensate=compensate,
+            plan_dir=plan_dir,
+            black_head=head_black,
+            video_ids=seg_video_ids,
+        )
         internal_cuts = _collect_internal_cuts(
             ws, segments, seg_video_ids, film, render_fps
         )
@@ -2433,6 +3163,8 @@ def render_plan(
             fade_out=fade_out,
             black_tail=black_tail,
             music=music,
+            fade_in=fade_in,
+            black_head=black_head,
         )
         if transparent_problem:
             raise PlanError(transparent_problem)
@@ -2541,6 +3273,14 @@ def render_plan(
                     ),
                     "透明通道成片导出",
                 )
+                trans_lufs_info = _apply_target_lufs(out_path, target_lufs_val)
+                if target_lufs_val is not None:
+                    ev.emit(
+                        "render.loudness",
+                        _loudness_event_message(trans_lufs_info),
+                        level="warn" if trans_lufs_info.get("warning") else "info",
+                        detail=dict(trans_lufs_info),
+                    )
                 out_info = probe_video(out_path)
                 trans_audio = dict(audio_norm_info)
                 trans_audio["applied"] = False
@@ -2569,6 +3309,9 @@ def render_plan(
                     "actual_dur": round(trans_actual, 6),
                     "frames": trans_planned,
                     "delta_ms": round((trans_actual - trans_dur) * 1000.0, 1),
+                    "video_id": seg_video_ids[0] if seg_video_ids else None,
+                    "src_in": round(seg.start_t, 6),
+                    "src_out": round(seg.end_t, 6),
                 }
                 trans_status = (
                     "unverified"
@@ -2622,7 +3365,15 @@ def render_plan(
                     "overlaps": [],
                     "effects": [],
                     "internal_cuts": internal_cuts,
-                    "plan": plan,
+                    "plan": {
+                        **plan,
+                        "fade_in": fade_in,
+                        "black_head": black_head,
+                    },
+                    "fade_out": round(fade_out, 3),
+                    "black_tail": round(black_tail, 3),
+                    "fade_in": round(fade_in, 3),
+                    "black_head": round(black_head, 3),
                     "plan_path": str(plan_path.resolve()) if plan_path is not None else None,
                     "mattes": [
                         {
@@ -2638,6 +3389,7 @@ def render_plan(
                     "subtitles": sub_meta,
                     "fps": render_fps,
                     "audio_normalize": trans_audio,
+                    "audio": trans_lufs_info,
                     "duration": round(out_info.duration, 3),
                     "music": None,
                 }
@@ -2659,16 +3411,30 @@ def render_plan(
         work = out_path.parent / (out_path.stem + "_parts")
         work.mkdir(parents=True, exist_ok=True)
         part_files: list[Path] = []
+        audio_files: list[Path] = []
         trans_count = 0
         overlap_count = 0
 
-        # 统一 jobs（段/重叠转场/旧版转场素材/黑尾）：帧数、源时间窗口与 dry-run 同源
+        # 统一 jobs（片头黑屏/段/重叠转场/旧版转场素材/黑尾）：帧数、源时间窗口与 dry-run 同源
         requested: list[tuple[str, float]] = film["requested"]
         parts: list[dict[str, Any]] = film["parts"]
         jobs: list[dict[str, Any]] = film["jobs"]
         part_frames = [int(p["frames"]) for p in parts]
         frame_check: list[dict[str, Any]] = []
         missing_transitions = set(film["missing_transitions"])
+        head_black_frames = 0
+        if jobs and jobs[0]["type"] == "black" and jobs[0].get("pos") == "head":
+            head_black_frames = int(jobs[0]["frames"])
+        film_start_frames = [int(x) for x in film["start_frame"]]
+
+        def _part_head_fade(part_idx: int) -> tuple[float, float]:
+            """该 part 在内容时间轴（black_head 之后）上的片头淡入参数。"""
+            if fade_in <= 0 or part_idx < 0 or part_idx >= len(film_start_frames):
+                return 0.0, 0.0
+            off = (film_start_frames[part_idx] - head_black_frames) / render_fps
+            if off < 0 or off >= fade_in:
+                return 0.0, max(0.0, off)
+            return fade_in, off
 
         # 预先解析特效回调（内建/自定义插件/字体图片资源），配置问题在编码前失败
         # 先解析段内效果（重叠转场 job 的 effects_a/effects_b 与相邻 seg job 共享同一份字典）
@@ -2752,6 +3518,8 @@ def render_plan(
                     raise PlanError(f"segments[{i}] 未指定 video，计划也没有默认 video")
                 source, _info, src_has_audio = _src_of(seg_video)
                 part = work / f"part_{i:03d}.mp4"
+                part_audio = work / f"part_{i:03d}.wav"
+                part_fade_in, part_fade_off = _part_head_fade(pi)
                 if progress is not None:
                     progress.update(
                         f"切段 {i + 1}/{nseg}：[{source.name}] "
@@ -2811,6 +3579,9 @@ def render_plan(
                         matte=mres["spec"],
                         mask_start=max(0.0, seg.start_t - range_start),
                         frames=part_frames[pi],
+                        audio_out=part_audio,
+                        fade_in=part_fade_in,
+                        fade_in_offset=part_fade_off,
                     )
                     _run(seg_cmd, f"切段 {i + 1}")
                 elif j.get("effects"):
@@ -2853,6 +3624,9 @@ def render_plan(
                             segment_frames=int(
                                 j.get("local_frames", part_frames[pi])
                             ),
+                            audio_out=part_audio,
+                            fade_in=part_fade_in,
+                            fade_in_offset=part_fade_off,
                         )
                     except EffectError as e:
                         raise PlanError(str(e)) from e
@@ -2877,11 +3651,15 @@ def render_plan(
                         canvas=canvas,
                         fps=render_fps,
                         frames=part_frames[pi],
+                        audio_out=part_audio,
+                        fade_in=part_fade_in,
+                        fade_in_offset=part_fade_off,
                     )
                     _run(seg_cmd, f"切段 {i + 1}")
                 _verify_part(pi, part)
                 pi += 1
                 part_files.append(part)
+                audio_files.append(part_audio)
                 if i in missing_transitions:
                     ev.emit(
                         "render.transition_missing",
@@ -2902,6 +3680,8 @@ def render_plan(
                 source_a, _ia, audio_a = _src_of(va)
                 source_b, _ib, audio_b = _src_of(vb)
                 ov_path = work / f"overlap_{i:03d}.mp4"
+                ov_audio = work / f"overlap_{i:03d}.wav"
+                ov_fade_in, ov_fade_off = _part_head_fade(pi)
                 spec = seg_a.overlap_after
                 fr = int(j["frames"])
                 dur_ov = fr / render_fps
@@ -2952,16 +3732,22 @@ def render_plan(
                         b_effect_offset=int(j.get("b_effect_offset", 0)),
                         b_segment_frames=int(j.get("b_segment_frames") or fr),
                         what=f"重叠转场 段{i + 1}→段{i + 2}",
+                        audio_out=ov_audio,
+                        fade_in=ov_fade_in,
+                        fade_in_offset=ov_fade_off,
                     )
                 except EffectError as e:
                     raise PlanError(str(e)) from e
                 _verify_part(pi, ov_path)
                 pi += 1
                 part_files.append(ov_path)
+                audio_files.append(ov_audio)
             elif jtype == "transition":
                 i = int(j["after_segment"])
                 asset = j["asset"]
                 tpart = work / f"trans_{i:03d}.mp4"
+                tpart_audio = work / f"trans_{i:03d}.wav"
+                trans_fade_in, trans_fade_off = _part_head_fade(pi)
                 dur = requested[pi][1]
                 ev.emit(
                     "render.transition",
@@ -2978,12 +3764,16 @@ def render_plan(
                         canvas=canvas,
                         fps=render_fps,
                         frames=part_frames[pi],
+                        audio_out=tpart_audio,
+                        fade_in=trans_fade_in,
+                        fade_in_offset=trans_fade_off,
                     ),
                     f"转场 {i + 1}",
                 )
                 _verify_part(pi, tpart)
                 pi += 1
                 part_files.append(tpart)
+                audio_files.append(tpart_audio)
                 trans_count += 1
                 if progress is not None:
                     progress.update(
@@ -2999,13 +3789,21 @@ def render_plan(
                     _, last_info, _ = _src_of(segments[-1].video or default_video_id or "")
                     bw = min(1280, last_info.width)
                     bh = round(last_info.height * bw / last_info.width) // 2 * 2
-                black = work / "tail_black.mp4"
+                black_pos = str(j.get("pos") or "tail")
+                black = work / (
+                    "head_black.mp4" if black_pos == "head" else "tail_black.mp4"
+                )
+                black_audio = black.with_suffix(".wav")
                 black_frames = part_frames[pi]
                 black_dur = black_frames / render_fps
                 black_dur_text = f"{black_dur:.6f}"
                 if progress is not None:
-                    progress.update(f"结尾黑屏 {black_dur:.1f}s…", force=True)
-                ev.emit("render.black_tail", f"追加结尾黑屏 {black_dur:.1f}s")
+                    label = "开头黑屏" if black_pos == "head" else "结尾黑屏"
+                    progress.update(f"{label} {black_dur:.1f}s…", force=True)
+                if black_pos == "head":
+                    ev.emit("render.black_head", f"开头黑屏 {black_dur:.1f}s")
+                else:
+                    ev.emit("render.black_tail", f"追加结尾黑屏 {black_dur:.1f}s")
                 _run(
                     [
                         ffmpeg,
@@ -3023,8 +3821,6 @@ def render_plan(
                         "anullsrc=r=44100:cl=stereo",
                         "-map",
                         "0:v:0",
-                        "-map",
-                        "1:a:0",
                         "-c:v",
                         "libx264",
                         "-preset",
@@ -3033,30 +3829,51 @@ def render_plan(
                         "20",
                         "-pix_fmt",
                         "yuv420p",
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "128k",
-                        "-ar",
-                        "44100",
-                        "-ac",
-                        "2",
+                        "-an",
                         *_vframe_args(black_frames),
                         "-t",
                         black_dur_text,
                         str(black),
+                        "-map",
+                        "1:a:0",
+                        "-vn",
+                        "-c:a",
+                        "pcm_s16le",
+                        "-ar",
+                        "44100",
+                        "-ac",
+                        "2",
+                        "-t",
+                        black_dur_text,
+                        str(black_audio),
                     ],
-                    "结尾黑屏",
+                    "开头黑屏" if black_pos == "head" else "结尾黑屏",
                 )
                 _verify_part(pi, black)
                 pi += 1
                 part_files.append(black)
+                audio_files.append(black_audio)
             else:
                 raise RuntimeError(f"未知成片片段类型：{jtype}")
         if pi != len(parts):
             raise RuntimeError(f"片段计划不一致：已编码 {pi} 段，计划 {len(parts)} 段")
+        if len(audio_files) != len(part_files):
+            raise RuntimeError(
+                f"音频片段计划不一致：{len(audio_files)} ≠ 视频片段 {len(part_files)}"
+            )
         part_meta = parts
 
+        # 音轨：各 part 的无损 PCM WAV 按帧网格拼成整片，再做响度均衡，最后只编码一次 AAC
+        film_audio = work / "film_audio.wav"
+        _stitch_part_audio(
+            audio_files,
+            part_frames,
+            render_fps,
+            film_audio,
+            fade_in=fade_in,
+            content_start_frame=head_black_frames,
+        )
+        film_dur = sum(part_frames) / render_fps
         concat_list = work / "concat.txt"
         concat_list.write_text(
             "".join(f"file '{p.resolve().as_posix()}'\n" for p in part_files),
@@ -3066,6 +3883,7 @@ def render_plan(
             progress.update(f"合成 {len(part_files)} 个片段…", force=True)
         ev.emit("render.concat", f"合成 {len(part_files)} 个片段 → {out_path.name}")
         ffmpeg, _ = require_ffmpeg()
+        video_concat = work / "video_concat.mp4"
         _run(
             [
                 ffmpeg,
@@ -3081,14 +3899,14 @@ def render_plan(
                 str(concat_list),
                 "-c",
                 "copy",
-                str(out_path),
+                str(video_concat),
             ],
             "合成",
         )
         if apply_norm:
             if progress is not None:
                 progress.update("音频均衡：跨段响度对齐…", force=True)
-            adjusted = _normalize_film_audio(out_path, part_meta)
+            adjusted = _normalize_film_audio(film_audio, part_meta, duration=film_dur)
             audio_norm_info["applied"] = True
             audio_norm_info["seams_adjusted"] = adjusted
             ev.emit(
@@ -3109,6 +3927,38 @@ def render_plan(
                 "音频均衡：已关闭（--no-audio-normalize）",
                 detail=audio_norm_info,
             )
+        # 视频流（concat -c copy）+ 整片音轨（唯一一次 AAC 编码）封装成片
+        if progress is not None:
+            progress.update("封装成片音轨（单次 AAC 编码）…", force=True)
+        _run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(video_concat),
+                "-i",
+                str(film_audio),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                str(out_path),
+            ],
+            "音轨封装",
+        )
         # 接缝输出时间轴落盘：flow-check 据此在成片上取样（架构师#1）
         # parts 带类型：flow-check 按"相邻有声段"取样，转场两侧都查（剪辑师残留#1）
         music_info: dict[str, Any] | None = None
@@ -3146,6 +3996,9 @@ def render_plan(
             )
             if music_info["duck"]:
                 music_msg += f"，duck {float(music_info['duck_db']):g}dB"
+                eff = music_info.get("duck_effective_db")
+                if eff is not None:
+                    music_msg += f"（实际≈{float(eff):.1f}dB）"
             elif music_info["duck_requested"]:
                 music_msg += f"，duck 跳过（{music_info['duck_skipped_reason']}）"
             ev.emit(
@@ -3162,6 +4015,7 @@ def render_plan(
                     "duck_requested": music_info["duck_requested"],
                     "duck": music_info["duck"],
                     "duck_db": music_info["duck_db"],
+                    "duck_effective_db": music_info.get("duck_effective_db"),
                     "duck_threshold_db": music_info["duck_threshold_db"],
                     "duck_skipped_reason": music_info["duck_skipped_reason"],
                     "fade_in": music_fade_in,
@@ -3228,6 +4082,14 @@ def render_plan(
                         f"字幕 {sub_meta['count']} 条：无有效可渲染条目（跳过叠加）",
                         level="warn",
                     )
+        audio_lufs_info = _apply_target_lufs(out_path, target_lufs_val)
+        if target_lufs_val is not None:
+            ev.emit(
+                "render.loudness",
+                _loudness_event_message(audio_lufs_info),
+                level="warn" if audio_lufs_info.get("warning") else "info",
+                detail=dict(audio_lufs_info),
+            )
         timeline = _build_cut_timeline(
             requested,
             parts,
@@ -3259,7 +4121,15 @@ def render_plan(
             "overlaps": film["overlaps"],
             "effects": film["effects"],
             "internal_cuts": internal_cuts,
-            "plan": plan,
+            "plan": {
+                **plan,
+                "fade_in": fade_in,
+                "black_head": black_head,
+            },
+            "fade_out": round(fade_out, 3),
+            "black_tail": round(black_tail, 3),
+            "fade_in": round(fade_in, 3),
+            "black_head": round(black_head, 3),
             "plan_path": str(plan_path.resolve()) if plan_path is not None else None,
             "mattes": [
                 {
@@ -3276,6 +4146,7 @@ def render_plan(
             "subtitles": sub_meta,
             "fps": render_fps,
             "audio_normalize": audio_norm_info,
+            "audio": audio_lufs_info,
             "duration": round(out_info.duration, 3),
             "music": (
                 {
@@ -3290,6 +4161,7 @@ def render_plan(
                     "duck_requested": (music_info or {}).get("duck_requested", False),
                     "duck": (music_info or {}).get("duck", False),
                     "duck_db": (music_info or {}).get("duck_db", duck_db_val),
+                    "duck_effective_db": (music_info or {}).get("duck_effective_db"),
                     "duck_threshold_db": (music_info or {}).get("duck_threshold_db"),
                     "duck_skipped_reason": (music_info or {}).get(
                         "duck_skipped_reason"
@@ -3337,8 +4209,11 @@ def render_plan(
                 "duration": out_info.duration,
                 "cuts_fixed": timeline["cuts_fixed"],
                 "fps_compensate": compensate,
+                "work_kept": bool(keep_work),
             },
         )
+        if not keep_work:
+            shutil.rmtree(work, ignore_errors=True)
         return out_path
     finally:
         conn.close()
@@ -3368,6 +4243,36 @@ def _probe_has_audio(path: Path) -> bool:
     return '"codec_type"' in proc.stdout
 
 
+def _dry_run_original_estimate(
+    segments: list[Segment],
+    keys: list[str | None],
+    src_of: Any,
+    unresolved: bool,
+) -> dict[str, Any]:
+    """dry-run 原声估算：返回 lufs（全段有音轨时实测拼接）/ all_audio / any_audio。"""
+    out: dict[str, Any] = {"lufs": None, "all_audio": False, "any_audio": False}
+    if unresolved or not segments or len(keys) != len(segments):
+        return out
+    paths: list[Path] = []
+    flags: list[bool] = []
+    for key in keys:
+        if key is None:
+            return out
+        try:
+            path, _, has_audio = src_of(str(key))
+        except (KeyError, OSError, RuntimeError):
+            return out
+        paths.append(path)
+        flags.append(bool(has_audio))
+    if not paths:
+        return out
+    out["any_audio"] = bool(any(flags))
+    out["all_audio"] = bool(all(flags))
+    if out["all_audio"]:
+        out["lufs"] = _estimate_original_lufs(segments, paths, flags)
+    return out
+
+
 def _dry_run_music_audio(
     *,
     music: Path | None,
@@ -3384,6 +4289,8 @@ def _dry_run_music_audio(
     auto_gap_lu: float,
     auto_target_lufs: float,
     unresolved: bool,
+    target_lufs: float | None = None,
+    original_estimate: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """dry-run 的配乐处理预演：按源段估算原声响度 + 实测 BGM 响度，复用渲染同一决策。"""
     if music is None:
@@ -3402,6 +4309,7 @@ def _dry_run_music_audio(
         "duck_requested": bool(duck_requested),
         "duck": False,
         "duck_db": float(duck_db),
+        "duck_effective_db": None,
         "duck_threshold_db": None,
         "duck_skipped_reason": None,
     }
@@ -3423,33 +4331,25 @@ def _dry_run_music_audio(
             )
         )
         return info
-    need_original = (volume_spec == "auto" and not replace) or (
-        duck_requested and not replace
+    need_original = (
+        (volume_spec == "auto" and not replace)
+        or (duck_requested and not replace)
+        or (target_lufs is not None and not replace)
     )
     original_lufs: float | None = None
     original_has_audio = False
-    if need_original and not unresolved and segments and len(keys) == len(segments):
-        paths: list[Path] = []
-        flags: list[bool] = []
-        complete = True
-        for key in keys:
-            if key is None:
-                complete = False
-                break
-            try:
-                path, _, has_audio = src_of(str(key))
-            except (KeyError, OSError, RuntimeError):
-                complete = False
-                break
-            paths.append(path)
-            flags.append(bool(has_audio))
-        if complete and paths:
-            original_has_audio = all(flags)
-            if original_has_audio:
-                original_lufs = _estimate_original_lufs(segments, paths, flags)
+    if need_original:
+        est = (
+            original_estimate
+            if original_estimate is not None
+            else _dry_run_original_estimate(segments, keys, src_of, unresolved)
+        )
+        original_has_audio = bool(est.get("all_audio"))
+        if original_has_audio:
+            original_lufs = est.get("lufs")
     music_lufs = (
         measure_loudness_lufs(music, start=float(music_start), duration=duration)
-        if volume_spec == "auto" and duration > 0
+        if (volume_spec == "auto" or target_lufs is not None) and duration > 0
         else None
     )
     info.update(
@@ -3466,6 +4366,72 @@ def _dry_run_music_audio(
         )
     )
     return info
+
+
+def _dry_run_audio_target(
+    target_lufs: float | None,
+    music_audio: dict[str, Any] | None,
+    orig_est: dict[str, Any],
+    music_replace: bool,
+) -> dict[str, Any]:
+    """dry-run 终混响度目标估算块（与 cuts.json 的 audio 块同字段）。"""
+    block: dict[str, Any] = {
+        "enabled": target_lufs is not None,
+        "target_lufs": round(float(target_lufs), 2) if target_lufs is not None else None,
+        "measured_lufs_before": None,
+        "measured_lufs_after": None,
+        "true_peak_db": None,
+        "gain_db": None,
+        "limiter_db": None,
+        "limited": False,
+        "passes": 0,
+        "hit_target": False,
+        "residual_lu": None,
+        "warning": None,
+        "estimated": True,
+        "skipped_reason": None,
+    }
+    if target_lufs is None:
+        return block
+    has_audio = False
+    est_before: float | None = None
+    music_lufs = music_audio.get("music_lufs") if music_audio is not None else None
+    if music_audio is not None and music_lufs is not None:
+        has_audio = True
+        gain = music_audio.get("computed_gain_db")
+        music_out = float(music_lufs) + (float(gain) if gain is not None else 0.0)
+        if music_replace:
+            est_before = round(music_out, 2)
+        else:
+            orig_l = music_audio.get("original_lufs")
+            if orig_l is None:
+                orig_l = orig_est.get("lufs")
+            if orig_l is None:
+                est_before = round(music_out, 2)
+            else:
+                est_before = round(
+                    10.0
+                    * math.log10(
+                        10.0 ** (float(orig_l) / 10.0)
+                        + 10.0 ** (music_out / 10.0)
+                    ),
+                    2,
+                )
+    else:
+        has_audio = bool(orig_est.get("any_audio"))
+        if orig_est.get("lufs") is not None:
+            est_before = round(float(orig_est["lufs"]), 2)
+    if not has_audio:
+        block["skipped_reason"] = "no_audio（成片无音轨，跳过响度目标对齐）"
+        return block
+    block["measured_lufs_before"] = est_before
+    block["measured_lufs_after"] = round(float(target_lufs), 2)
+    block["gain_db"] = (
+        round(float(target_lufs) - est_before, 2) if est_before is not None else None
+    )
+    block["hit_target"] = True
+    block["residual_lu"] = 0.0
+    return block
 
 
 def dry_run_plan(
@@ -3486,6 +4452,7 @@ def dry_run_plan(
     music_duck_db: float | str | None = None,
     music_auto_gap_lu: float = MUSIC_AUTO_GAP_LU,
     music_auto_target_lufs: float = MUSIC_AUTO_REPLACE_LUFS,
+    target_lufs: float | str | None = None,
     audio_normalize: bool = True,
     plan_path: Path | None = None,
     subtitle_files: list[Path] | None = None,
@@ -3500,8 +4467,13 @@ def dry_run_plan(
     volume_spec = parse_music_volume(music_volume)
     duck_db_val = normalize_music_duck_db(music_duck_db)
     duck_requested = resolve_music_duck(music_duck, volume_spec)
+    target_lufs_val = normalize_target_lufs(target_lufs)
     index = FrameIndex(ws)
     segments = _segments_of(plan)
+    fade_out = float(plan.get("fade_out", 0) or 0)
+    black_tail = float(plan.get("black_tail", 0.5 if fade_out > 0 else 0) or 0)
+    fade_in = _parse_plan_seconds(plan, "fade_in")
+    black_head = _parse_plan_seconds(plan, "black_head")
     errors: list[str] = []
     warnings: list[str] = []
     subtitle_cfg: dict[str, Any] | None = None
@@ -3617,6 +4589,7 @@ def dry_run_plan(
         "music_grid": None,
     }
     clamped_idx: set[int] = set()
+    head_black = _rounded_head_black(black_head, fps)
     if not unresolved:
         snap_info = _apply_snapping(
             ws,
@@ -3630,6 +4603,7 @@ def dry_run_plan(
             music=music if music_ok else None,
             music_start=music_start,
             fps=fps,
+            head_offset=head_black,
         )
         for i, seg in enumerate(segments):
             key = keys[i]
@@ -3755,8 +4729,6 @@ def dry_run_plan(
                 view["matte"] = mview
             seg_views.append(view)
 
-    fade_out = float(plan.get("fade_out", 0) or 0)
-    black_tail = float(plan.get("black_tail", 0.5 if fade_out > 0 else 0) or 0)
     if not unresolved:
         trans_problem = _transparent_plan_problem(
             segments=segments,
@@ -3765,6 +4737,8 @@ def dry_run_plan(
             fade_out=fade_out,
             black_tail=black_tail,
             music=music,
+            fade_in=fade_in,
+            black_head=black_head,
         )
         if trans_problem:
             errors.append(trans_problem)
@@ -3780,6 +4754,8 @@ def dry_run_plan(
                 fps=fps,
                 compensate=compensate,
                 plan_dir=plan_path.parent if plan_path is not None else None,
+                black_head=head_black,
+                video_ids=seg_video_ids,
             )
         except PlanError as e:
             errors.append(str(e))
@@ -3861,6 +4837,11 @@ def dry_run_plan(
     ]
     if unresolved:
         notes.append("存在未入索引/未指定视频的段，本次未模拟吸附与夹取")
+    orig_est = (
+        _dry_run_original_estimate(segments, keys, _src_of, unresolved)
+        if (music is not None or target_lufs_val is not None)
+        else {"lufs": None, "all_audio": False, "any_audio": False}
+    )
     music_audio = _dry_run_music_audio(
         music=music,
         music_ok=music_ok,
@@ -3876,11 +4857,21 @@ def dry_run_plan(
         auto_gap_lu=music_auto_gap_lu,
         auto_target_lufs=music_auto_target_lufs,
         unresolved=unresolved,
+        target_lufs=target_lufs_val,
+        original_estimate=orig_est,
     )
     if music_audio is not None and (
         music_audio["volume_mode"] == "auto" or music_audio["duck_requested"]
     ):
         notes.append("配乐 auto 响度 / duck 数值为按源段预估值，成片以 render 实测为准")
+    audio_target = _dry_run_audio_target(
+        target_lufs_val, music_audio, orig_est, music_replace
+    )
+    if target_lufs_val is not None:
+        notes.append(
+            "终混响度目标字段为 dry-run 估算，成片以 render 实测为准；"
+            "受真峰值限制（≤ -1.0 dBTP 限幅）可能达不到目标"
+        )
     cuts_path = Path(str(out_path) + ".cuts.json")
     report: dict[str, Any] = {
         "ok": not errors,
@@ -3894,6 +4885,8 @@ def dry_run_plan(
         "fps_compensate": compensate,
         "fade_out": round(fade_out, 3),
         "black_tail": round(black_tail, 3),
+        "fade_in": round(fade_in, 3),
+        "black_head": round(black_head, 3),
         "music": str(music) if music is not None else None,
         "music_offset": round(float(snap_info["music_offset"]), 3),
         "music_grid": _compact_music_grid(snap_info.get("music_grid")),
@@ -3902,6 +4895,11 @@ def dry_run_plan(
             "enabled": bool(audio_normalize),
             "seam_fade_ms": round(SEAM_FADE_SEC * 1000) if audio_normalize else 0,
         },
+        "audio": audio_target,
+        "target_lufs": audio_target["target_lufs"],
+        "measured_lufs_before": audio_target["measured_lufs_before"],
+        "measured_lufs_after": audio_target["measured_lufs_after"],
+        "true_peak_db": audio_target["true_peak_db"],
         "snaps": snap_info["snaps"],
         "beats_film": snap_info["film_beats"],
         "seams_out": timeline_dry["seams_out"],
@@ -3926,6 +4924,7 @@ def dry_run_plan(
         report["music_lufs"] = music_audio["music_lufs"]
         report["music_duck"] = music_audio["duck"]
         report["music_duck_db"] = music_audio["duck_db"]
+        report["music_duck_effective_db"] = music_audio.get("duck_effective_db")
         report["music_duck_requested"] = music_audio["duck_requested"]
         report["music_duck_skipped_reason"] = music_audio["duck_skipped_reason"]
     return report
@@ -4138,10 +5137,14 @@ def format_dry_run(report: dict[str, Any]) -> str:
             parts.append(f"音量 {float(ma.get('volume') or 0):g}")
         if ma.get("duck"):
             thr = ma.get("duck_threshold_db")
-            parts.append(
-                f"duck 开启 {float(ma.get('duck_db') or 0):g}dB"
-                + (f"（阈值 {float(thr):.1f} dB）" if thr is not None else "")
-            )
+            eff = ma.get("duck_effective_db")
+            seg = f"duck 开启 {float(ma.get('duck_db') or 0):g}dB"
+            extra: list[str] = []
+            if eff is not None:
+                extra.append(f"预估实际≈{float(eff):.1f}dB")
+            if thr is not None:
+                extra.append(f"阈值 {float(thr):.1f} dB")
+            parts.append(seg + (f"（{'，'.join(extra)}）" if extra else ""))
         elif ma.get("duck_requested"):
             parts.append(f"duck 跳过（{ma.get('duck_skipped_reason') or '-'}）")
         lines.append("配乐处理：" + " · ".join(parts))
@@ -4151,6 +5154,489 @@ def format_dry_run(report: dict[str, Any]) -> str:
             lines.append("音频：默认温和均衡（跨段响度对齐 + 接缝 50ms 短淡；BGM 轨不压）")
         else:
             lines.append("音频：均衡已关闭（--no-audio-normalize）")
+    au = report.get("audio")
+    if isinstance(au, dict) and au.get("target_lufs") is not None:
+        tgt = float(au["target_lufs"])
+        if au.get("skipped_reason"):
+            lines.append(f"响度目标：{tgt:g} LUFS · 跳过（{au['skipped_reason']}）")
+        else:
+            before = au.get("measured_lufs_before")
+            before_s = f"估算 {float(before):.1f} → " if before is not None else ""
+            lines.append(
+                f"响度目标：{tgt:g} LUFS（{before_s}{tgt:.1f} LUFS；"
+                "真峰值 ≤ -1.0 dBTP 限幅，受真峰值限制可能达不到目标；"
+                "dry-run 估算，成片以 render 实测为准）"
+            )
     for note in report.get("notes", []):
         lines.append(f"注：{note}")
     return "\n".join(lines)
+
+
+# ── render --preflight / --verify ──────────────────────────────────────
+
+PREFLIGHT_VERIFY_EXIT_CODE = 3
+VERIFY_ISSUE_LIMIT = 8
+FLOW_OK_MIN_SCORE = 7
+_PREFLIGHT_ERROR_MAX = 160
+
+
+def _clip_short(value: Any, limit: int = 80) -> str:
+    text = "" if value is None else str(value)
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[:limit]
+    return text[: limit - 1] + "…"
+
+
+def _preflight_lint_block(
+    plan: dict[str, Any],
+    plan_path: Path | None,
+    *,
+    recipe_name: str = "high-energy",
+    style: str | None = None,
+) -> dict[str, Any]:
+    from cutlens.lint import run_lint
+    from cutlens.recipes import get_recipe
+
+    try:
+        report = run_lint(
+            plan,
+            get_recipe(recipe_name),
+            plan_path=plan_path,
+            style=style or None,
+        )
+    except Exception as e:  # noqa: BLE001 - lint 失败计入预检错误
+        return {
+            "ok": False,
+            "errors": [{"code": "LINT_ERROR", "message": _clip_short(str(e))}],
+            "error_count": 1,
+            "warning_count": 0,
+            "suppressed": 0,
+            "style": None,
+        }
+    return {
+        "ok": not report.errors,
+        "errors": [
+            {"code": f.rule, "message": _clip_short(f.message)}
+            for f in report.errors[:VERIFY_ISSUE_LIMIT]
+        ],
+        "error_count": len(report.errors),
+        "warning_count": len(report.warnings),
+        "suppressed": len(report.suppressed),
+        "style": report.style,
+    }
+
+
+def _preflight_repeats_block(
+    ws: Workspace | None, plan_path: Path | None
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": True,
+        "candidates": 0,
+        "cross_segment": 0,
+        "source_overlaps": 0,
+        "skipped": False,
+        "warning": None,
+    }
+    if ws is None or plan_path is None:
+        out["skipped"] = True
+        return out
+    from cutlens.repeats import RepeatParams, scan_plan
+
+    try:
+        payload = scan_plan(ws, plan_path, RepeatParams())
+    except Exception as e:  # noqa: BLE001 - 重复扫描失败只作警告
+        out["skipped"] = True
+        out["warning"] = f"重复检查跳过：{_clip_short(e, 120)}"
+        return out
+    candidates = list(payload.get("candidates") or [])
+    out["candidates"] = len(candidates)
+    out["cross_segment"] = sum(
+        1 for c in candidates if isinstance(c, dict) and c.get("cross_segment")
+    )
+    out["source_overlaps"] = len(list(payload.get("source_overlaps") or []))
+    return out
+
+
+def build_preflight(
+    plan: dict[str, Any],
+    plan_path: Path | None,
+    dry_report: dict[str, Any],
+    *,
+    ws: Workspace | None = None,
+    recipe_name: str = "high-energy",
+    lint_style: str | None = None,
+) -> dict[str, Any]:
+    """汇总预检：lint（error 阻断）+ repeats（只告警）+ dry-run qc_preflight。"""
+    lint = _preflight_lint_block(
+        plan, plan_path, recipe_name=recipe_name, style=lint_style
+    )
+    repeats = _preflight_repeats_block(ws, plan_path)
+    qc_pre = dry_report.get("qc_preflight") if isinstance(dry_report, dict) else {}
+    qc_pre = qc_pre if isinstance(qc_pre, dict) else {}
+    internal = list(qc_pre.get("internal_cuts") or [])
+    seams = list(qc_pre.get("soft_seams") or [])
+    soft = [s for s in seams if isinstance(s, dict) and s.get("soft")]
+    qc_warnings = [str(w) for w in (qc_pre.get("warnings") or [])]
+    qc_summary = {
+        "internal_cuts": len(internal),
+        "soft_seams": len(soft),
+        "seams": len(seams),
+        "warnings": len(qc_warnings),
+    }
+    render_errors = [str(e) for e in (dry_report.get("errors") or [])]
+    render_warnings = [str(w) for w in (dry_report.get("warnings") or [])]
+    errors: list[str] = [
+        _clip_short(
+            f"lint {item['code']}: {item['message']}", _PREFLIGHT_ERROR_MAX
+        )
+        for item in lint["errors"]
+    ]
+    errors.extend(_clip_short(e, _PREFLIGHT_ERROR_MAX) for e in render_errors)
+    if not dry_report.get("ok", True) and not render_errors:
+        errors.append("render 校验未通过")
+    warnings: list[str] = []
+    warnings.extend(_clip_short(w, _PREFLIGHT_ERROR_MAX) for w in render_warnings)
+    warnings.extend(_clip_short(w, _PREFLIGHT_ERROR_MAX) for w in qc_warnings)
+    if repeats.get("warning"):
+        warnings.append(_clip_short(str(repeats["warning"]), _PREFLIGHT_ERROR_MAX))
+    rep_warn = int(repeats["candidates"]) + int(repeats["source_overlaps"])
+    if rep_warn:
+        warnings.append(
+            f"重复画面候选 {repeats['candidates']}（跨段 {repeats['cross_segment']}）"
+            f"；同源区间重用 {repeats['source_overlaps']} 处"
+        )
+    counts = {
+        "lint": int(lint["warning_count"]),
+        "render": len(render_warnings),
+        "repeats": rep_warn + (1 if repeats.get("warning") else 0),
+        "qc_preflight": len(qc_warnings),
+    }
+    counts["total"] = sum(int(v) for v in counts.values())
+    return {
+        "ok": not errors,
+        "lint": lint,
+        "repeats": repeats,
+        "qc_preflight": qc_summary,
+        "errors": errors,
+        "warnings": warnings[:VERIFY_ISSUE_LIMIT],
+        "warning_counts": counts,
+        "dry_run_ok": bool(dry_report.get("ok")),
+    }
+
+
+def build_preflight_error(message: str) -> dict[str, Any]:
+    """预检前置步骤（如计划解析）直接失败时的紧凑块。"""
+    return {
+        "ok": False,
+        "lint": {
+            "ok": False,
+            "errors": [],
+            "error_count": 0,
+            "warning_count": 0,
+            "suppressed": 0,
+            "style": None,
+        },
+        "repeats": {
+            "ok": True,
+            "candidates": 0,
+            "cross_segment": 0,
+            "source_overlaps": 0,
+            "skipped": True,
+            "warning": None,
+        },
+        "qc_preflight": {
+            "internal_cuts": 0,
+            "soft_seams": 0,
+            "seams": 0,
+            "warnings": 0,
+        },
+        "errors": [_clip_short(message, _PREFLIGHT_ERROR_MAX)],
+        "warnings": [],
+        "warning_counts": {
+            "lint": 0,
+            "render": 0,
+            "repeats": 0,
+            "qc_preflight": 0,
+            "total": 0,
+        },
+        "dry_run_ok": False,
+    }
+
+
+def format_preflight_text(preflight: dict[str, Any]) -> str:
+    lint = preflight.get("lint") or {}
+    repeats = preflight.get("repeats") or {}
+    qc = preflight.get("qc_preflight") or {}
+    counts = preflight.get("warning_counts") or {}
+    ok = bool(preflight.get("ok"))
+    line = (
+        f"preflight ok={'true' if ok else 'false'}"
+        f" | lint errors={int(lint.get('error_count') or 0)}"
+        f" warnings={int(lint.get('warning_count') or 0)}"
+        f" | repeats candidates={int(repeats.get('candidates') or 0)}"
+        f" cross={int(repeats.get('cross_segment') or 0)}"
+        f" overlaps={int(repeats.get('source_overlaps') or 0)}"
+        f" | qc_preflight internal_cuts={int(qc.get('internal_cuts') or 0)}"
+        f" soft_seams={int(qc.get('soft_seams') or 0)}"
+        f" | warnings={int(counts.get('total') or 0)}"
+    )
+    if ok:
+        return line
+    lines = [line]
+    for err in list(preflight.get("errors") or [])[:VERIFY_ISSUE_LIMIT]:
+        lines.append(f"错误: {_clip_short(err, _PREFLIGHT_ERROR_MAX)}")
+    return "\n".join(lines)
+
+
+def _summarize_qc_payload(qc_payload: dict[str, Any]) -> dict[str, Any]:
+    issues = [i for i in (qc_payload.get("issues") or []) if isinstance(i, dict)]
+    cuts = qc_payload.get("cuts")
+    cuts = cuts if isinstance(cuts, dict) else {}
+    check = cuts.get("check")
+    check = check if isinstance(check, dict) else {}
+    ac = qc_payload.get("audio_check")
+    ac = ac if isinstance(ac, dict) else {}
+    duration_ok = True
+    dur = qc_payload.get("duration")
+    if isinstance(dur, dict) and dur.get("expected") is not None:
+        duration_ok = not any(i.get("code") == "DURATION_MISMATCH" for i in issues)
+    return {
+        "ok": bool(qc_payload.get("ok")),
+        "verdict": qc_payload.get("verdict"),
+        "issues": [
+            {
+                "code": str(item.get("code") or ""),
+                "message": _clip_short(item.get("message")),
+            }
+            for item in issues[:VERIFY_ISSUE_LIMIT]
+        ],
+        "issue_count": len(issues),
+        "audio_check": {
+            "status": str(ac.get("status") or "skipped"),
+            "max_lag_ms": ac.get("max_lag_ms"),
+            "mismatches": len(ac.get("mismatches") or []),
+            "skipped": int(ac.get("skipped") or 0),
+        },
+        "cuts": {
+            "expected": int(check.get("expected") or 0) if check else 0,
+            "detected": int(cuts.get("detected") or 0),
+            "missing": len(check.get("missing") or []) if check else 0,
+            "extra": len(check.get("extra") or []) if check else 0,
+        },
+        "duration_ok": duration_ok,
+    }
+
+
+def _summarize_flow_report(flow_report: dict[str, Any]) -> dict[str, Any]:
+    findings = [
+        f for f in (flow_report.get("findings") or []) if isinstance(f, dict)
+    ]
+    by_rule: dict[str, int] = {}
+    for finding in findings:
+        rule = str(finding.get("rule") or "")
+        by_rule[rule] = by_rule.get(rule, 0) + 1
+    score = int(flow_report.get("score") or 0)
+    errors = sum(1 for f in findings if f.get("level") == "error")
+    return {
+        "ok": score >= FLOW_OK_MIN_SCORE and errors == 0,
+        "score": score,
+        "verdict": flow_report.get("verdict"),
+        "counts": {
+            "findings": len(findings),
+            "warn": len(findings) - errors,
+            "error": errors,
+            "by_rule": dict(sorted(by_rule.items())),
+        },
+        "issues": [
+            {
+                "rule": str(f.get("rule") or ""),
+                "level": str(f.get("level") or "warn"),
+                "message": _clip_short(f.get("message")),
+            }
+            for f in findings[:VERIFY_ISSUE_LIMIT]
+        ],
+    }
+
+
+def build_verify_payload(
+    qc_payload: dict[str, Any] | None,
+    flow_report: dict[str, Any] | None,
+    *,
+    qc_error: str | None = None,
+    flow_error: str | None = None,
+) -> dict[str, Any]:
+    if qc_payload is None:
+        qc: dict[str, Any] = {
+            "ok": False,
+            "verdict": "fail",
+            "issues": [
+                {
+                    "code": "VERIFY_QC_FAILED",
+                    "message": _clip_short(qc_error or "qc 未执行"),
+                }
+            ],
+            "issue_count": 1,
+            "audio_check": {
+                "status": "skipped",
+                "max_lag_ms": None,
+                "mismatches": 0,
+                "skipped": 0,
+            },
+            "cuts": {
+                "expected": 0,
+                "detected": 0,
+                "missing": 0,
+                "extra": 0,
+            },
+            "duration_ok": False,
+        }
+    else:
+        qc = _summarize_qc_payload(qc_payload)
+    if flow_report is None:
+        flow: dict[str, Any] = {
+            "ok": False,
+            "score": 0,
+            "verdict": _clip_short(flow_error or "flow-check 未执行"),
+            "counts": {
+                "findings": 0,
+                "warn": 0,
+                "error": 1,
+                "by_rule": {},
+            },
+            "issues": [
+                {
+                    "rule": "FLOW_ERROR",
+                    "level": "error",
+                    "message": _clip_short(flow_error or "flow-check 未执行"),
+                }
+            ],
+        }
+    else:
+        flow = _summarize_flow_report(flow_report)
+    return {
+        "qc": qc,
+        "flow_check": flow,
+        "failed": not qc["ok"] or not flow["ok"],
+    }
+
+
+def run_verify(
+    out_path: Path,
+    *,
+    ws: Workspace | None = None,
+    plan: dict[str, Any] | None = None,
+    recipe_name: str = "high-energy",
+    audio_check: bool = True,
+    audio_lag_ms: float | None = None,
+) -> dict[str, Any]:
+    """成片验收：qc(--expected-edl cuts.json，含 audio_check) + flow-check。"""
+    cuts_path = Path(str(out_path) + ".cuts.json")
+    cuts_plan = plan
+    qc_payload: dict[str, Any] | None = None
+    qc_error: str | None = None
+    try:
+        from cutlens.qc import DEFAULT_AUDIO_LAG_MS, analyze_qc, load_edl
+
+        workspace = Path(ws.root).resolve() if ws is not None else None
+        edl: dict[str, Any] | None = None
+        if cuts_path.is_file():
+            edl = load_edl(cuts_path)
+            if cuts_plan is None:
+                try:
+                    raw = json.loads(cuts_path.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw, dict) and isinstance(raw.get("plan"), dict):
+                        cuts_plan = raw["plan"]
+                except (OSError, ValueError):
+                    cuts_plan = None
+        lag_ms = DEFAULT_AUDIO_LAG_MS if audio_lag_ms is None else float(audio_lag_ms)
+        if edl is not None:
+            qc_payload = analyze_qc(
+                out_path,
+                expected_duration=edl.get("duration"),
+                expected_cuts=edl.get("cuts"),
+                internal_cuts=list(edl.get("internal_cuts") or []),
+                non_cut_windows=list(edl.get("non_cut_windows") or []),
+                audio_parts=edl.get("parts"),
+                music=edl.get("music"),
+                audio_check=audio_check,
+                audio_lag_ms=lag_ms,
+                head_black=float(edl.get("black_head") or 0.0),
+                black_windows=edl.get("black_windows"),
+                workspace=workspace,
+            )
+        else:
+            qc_payload = analyze_qc(
+                out_path,
+                audio_check=False,
+                audio_lag_ms=lag_ms,
+                workspace=workspace,
+            )
+    except Exception as e:  # noqa: BLE001 - 验收失败写入 verify 块
+        qc_error = str(e)
+    flow_report: dict[str, Any] | None = None
+    flow_error: str | None = None
+    try:
+        from cutlens.flowcheck import flow_check
+
+        video_id: str | None = None
+        if ws is not None and isinstance(cuts_plan, dict) and cuts_plan.get("video"):
+            try:
+                video_id = FrameIndex(ws).resolve_video(str(cuts_plan["video"]))
+            except Exception:  # noqa: BLE001 - 未索引时只按成片做流畅度体检
+                video_id = None
+        flow_report = flow_check(
+            out_path,
+            plan=cuts_plan if isinstance(cuts_plan, dict) else None,
+            recipe_name=recipe_name,
+            ws=ws if video_id is not None else None,
+            video_id=video_id,
+        )
+    except Exception as e:  # noqa: BLE001
+        flow_error = str(e)
+    return build_verify_payload(
+        qc_payload, flow_report, qc_error=qc_error, flow_error=flow_error
+    )
+
+
+def format_verify_text(verify: dict[str, Any]) -> str:
+    qc = verify.get("qc") if isinstance(verify.get("qc"), dict) else {}
+    flow = (
+        verify.get("flow_check")
+        if isinstance(verify.get("flow_check"), dict)
+        else {}
+    )
+    ac = qc.get("audio_check") if isinstance(qc.get("audio_check"), dict) else {}
+    cuts = qc.get("cuts") if isinstance(qc.get("cuts"), dict) else {}
+    counts = flow.get("counts") if isinstance(flow.get("counts"), dict) else {}
+    failed = bool(verify.get("failed"))
+    line = (
+        f"verify ok={'false' if failed else 'true'}"
+        f" | qc={qc.get('verdict')} ok={'true' if qc.get('ok') else 'false'}"
+        f" issues={int(qc.get('issue_count') or 0)}"
+        f" audio_check={ac.get('status') or 'skipped'}"
+        f"(max_lag_ms={ac.get('max_lag_ms')},"
+        f"mismatches={int(ac.get('mismatches') or 0)},"
+        f"skipped={int(ac.get('skipped') or 0)})"
+        f" cuts={int(cuts.get('detected') or 0)}/{int(cuts.get('expected') or 0)}"
+        f" | flow_check ok={'true' if flow.get('ok') else 'false'}"
+        f" score={int(flow.get('score') or 0)}/10"
+        f" findings={int(counts.get('findings') or 0)}"
+    )
+    if not failed:
+        return line
+    details: list[str] = []
+    qc_issues = [i for i in (qc.get("issues") or []) if isinstance(i, dict)]
+    if qc_issues:
+        details.append(
+            f"qc {qc_issues[0].get('code')}: {_clip_short(qc_issues[0].get('message'))}"
+        )
+    flow_issues = [i for i in (flow.get("issues") or []) if isinstance(i, dict)]
+    if flow_issues:
+        details.append(
+            f"flow {flow_issues[0].get('rule')}: {_clip_short(flow_issues[0].get('message'))}"
+        )
+    if details:
+        line += "\n  " + "；".join(details)
+    return line

@@ -475,3 +475,52 @@ def test_analyze_qc_excludes_non_hard_windows_and_only_hard_cuts(qc_media):
     assert tail["cuts"]["ignored"] == 1
     assert tail["cuts"]["ignored_spikes"][0]["reason"] == "fade_out"
     assert tail["cuts"]["check"]["extra"] == []
+
+
+def test_load_edl_fade_in_window_anchors_after_black_head(tmp_path):
+    from cutlens.qc import load_edl
+
+    # 片头黑 part + plan.black_head：fade_in 窗在黑场之后，不与 [0,..] 重叠
+    data = {
+        "duration": 2.0,
+        "fps": 25.0,
+        "parts": [
+            {"type": "black", "dur": 0.5, "pos": "head"},
+            {"type": "seg", "dur": 1.0},
+            {"type": "seg", "dur": 0.5},
+        ],
+        "plan": {"black_head": 0.5, "fade_in": 0.25, "fade_out": 0.2},
+        "music": {"path": "bgm.wav", "replace": False, "start": 3.5},
+    }
+    edl = tmp_path / "fade_head.cuts.json"
+    edl.write_text(json.dumps(data), encoding="utf-8")
+    spec = load_edl(edl)
+    windows = [w for w in spec["non_cut_windows"] if w["type"] == "fade_in"]
+    assert len(windows) == 1
+    assert round(windows[0]["start"], 3) == 0.5
+    assert round(windows[0]["end"], 3) == 0.75
+    assert windows[0]["ramp_end"] > windows[0]["end"]
+    assert windows[0]["ramp_end"] <= 1.5
+    assert spec["music"]["start"] == 3.5
+    assert spec["music"]["replace"] is False
+
+    # 首段时长不足以容纳 fade_in：窗口止于首段终点且不留 ramp_end（保护终点处真实硬切）
+    data_short = {
+        "duration": 1.5,
+        "fps": 25.0,
+        "parts": [
+            {"type": "black", "dur": 0.5, "pos": "head"},
+            {"type": "seg", "dur": 0.2},
+            {"type": "seg", "dur": 0.8},
+        ],
+        "plan": {"black_head": 0.5, "fade_in": 0.5},
+    }
+    edl_short = tmp_path / "fade_short.cuts.json"
+    edl_short.write_text(json.dumps(data_short), encoding="utf-8")
+    short_windows = [
+        w for w in load_edl(edl_short)["non_cut_windows"] if w["type"] == "fade_in"
+    ]
+    assert len(short_windows) == 1
+    assert round(short_windows[0]["start"], 3) == 0.5
+    assert round(short_windows[0]["end"], 3) == 0.7
+    assert "ramp_end" not in short_windows[0]

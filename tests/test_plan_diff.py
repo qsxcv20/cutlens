@@ -279,14 +279,18 @@ def test_diff_replace_and_global_fields_with_fade_out():
     changed_all["video"] = "vid-z"
     changed_all["intent"] = "新意图"
     changed_all["style"] = "noir"
+    changed_all["fade_in"] = 0.5
+    changed_all["black_head"] = 0.5
     changed_all["fade_out"] = 1.0
     changed_all["black_tail"] = 0.5
     changed_all["subtitles"] = {"cues": [{"start": 0, "end": 1, "text": "字幕"}]}
     delta3 = diff_plan(old, changed_all)
     assert [c["field"] for c in delta3["global"]] == list(GLOBAL_KEYS)
     assert delta3["counts"]["unchanged"] == 3
-    assert delta3["film"]["affected_range"] == {"start": 0.0, "end": 6.5}
-    assert delta3["summary"].endswith("；全局 6 项变更")
+    assert delta3["film"]["old_duration"] == 6.0
+    assert delta3["film"]["new_duration"] == 7.0
+    assert delta3["film"]["affected_range"] == {"start": 0.0, "end": 7.0}
+    assert delta3["summary"].endswith("；全局 8 项变更")
 
 
 def test_diff_with_overlap_transition_estimates_film_timeline():

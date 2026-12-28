@@ -1303,7 +1303,7 @@ def overlay_filter_step(index: int, ov: dict[str, Any], prev_label: str) -> str:
     enable = f"gte(t,{start:.3f})*lt(t,{end:.3f})"
     return (
         f"[{prev_label}][{index}:v]overlay=x={int(ov['x'])}:y={int(ov['y'])}:"
-        f"format=auto:enable='{enable}'"
+        f"format=auto:eof_action=pass:enable='{enable}'"
     )
 
 
@@ -1364,6 +1364,8 @@ def burn_subtitles_video(
         "yuv420p",
         "-c:a",
         "copy",
+        "-t",
+        f"{dur:.3f}",
     ]
     if dst.suffix.lower() in {".mp4", ".mov", ".m4v"}:
         cmd += ["-movflags", "+faststart"]

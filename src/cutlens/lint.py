@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,14 @@ LINT_STYLES = ("standard", "full_clip", "long_take")
 LINT_STYLE_ALIASES = {"story": "long_take"}
 RHYTHM_RULES = frozenset({"R1", "R2", "R3"})
 RHYTHM_SILENCED_STYLES = frozenset({"full_clip", "long_take"})
+FADE_MAX_SEC = 30.0
+BLACK_MAX_SEC = 60.0
+DURATION_FIELDS = (
+    ("fade_in", FADE_MAX_SEC),
+    ("fade_out", FADE_MAX_SEC),
+    ("black_head", BLACK_MAX_SEC),
+    ("black_tail", BLACK_MAX_SEC),
+)
 
 
 def normalize_lint_style(value: Any) -> str:
@@ -80,6 +89,40 @@ def _collect_findings(
     if not segs:
         findings.append(Finding("error", "E00", "计划没有 segments"))
         return findings
+
+    # R10 片头/片尾时长字段（fade_in/fade_out/black_head/black_tail）合法性
+    for field, max_sec in DURATION_FIELDS:
+        raw = plan.get(field)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            findings.append(
+                Finding("error", "R10", f"{field} 必须是数字（秒）：{raw!r}")
+            )
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            findings.append(
+                Finding("error", "R10", f"{field} 必须是数字（秒）：{raw!r}")
+            )
+            continue
+        if not math.isfinite(val):
+            findings.append(
+                Finding("error", "R10", f"{field} 必须是有限数字（秒）：{raw!r}")
+            )
+        elif val < 0:
+            findings.append(
+                Finding("error", "R10", f"{field} 不能为负数（{val:g}s）")
+            )
+        elif val > max_sec:
+            findings.append(
+                Finding(
+                    "error",
+                    "R10",
+                    f"{field}={val:g}s 超过合理上界 {max_sec:g}s",
+                )
+            )
 
     lo, hi = recipe.shot_sec
     _, phi = recipe.pace_sec
