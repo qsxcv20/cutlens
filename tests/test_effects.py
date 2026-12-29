@@ -13,6 +13,7 @@ from cutlens.effects import (
     OverlapSpec,
     SegmentEffect,
     check_effect_available,
+    load_custom_callable,
     normalize_effect_spec,
     normalize_overlap_spec,
     normalize_segment_effects,
@@ -613,3 +614,136 @@ def test_planar_replace_registered_as_segment_builtin(tmp_path):
     with pytest.raises(EffectError) as ei:
         normalize_effect_spec({"type": "sparkle"}, kind="segment")
     assert "mask_focus/planar_replace" in str(ei.value)
+
+
+# ---------------------------------------------------------------------------
+# fxpresets 预设参数校验（module == cutlens.fxpresets）
+# ---------------------------------------------------------------------------
+
+_PRESET_NAMES = (
+    "ripple",
+    "shake",
+    "zoom_pulse",
+    "flash",
+    "vignette",
+    "grain",
+    "rgb_split",
+    "glitch",
+    "soft_glow",
+)
+
+
+def test_fxpreset_shorthand_typo_param_fails_check_and_hook():
+    spec = normalize_effect_spec(
+        {"type": "custom", "params": {"preset": "ripple", "amplitude": 12}},
+        kind="segment",
+    )
+    with pytest.raises(EffectError) as ei:
+        check_effect_available(spec, None, kind="segment", what="段 1 effects[1]")
+    msg = str(ei.value)
+    assert "段 1 effects[1]" in msg
+    assert "未知参数 amplitude" in msg
+    assert "amplitude_px" in msg and "wavelength_px" in msg
+    with pytest.raises(EffectError) as ei2:
+        resolve_segment_hook(spec, None, what="段 1 effects[1]")
+    msg2 = str(ei2.value)
+    assert "段 1 effects[1]" in msg2
+    assert "未知参数 amplitude" in msg2
+
+    raw = EffectSpec("custom", {"preset": "ripple", "amplitude": 12})
+    with pytest.raises(EffectError) as ei3:
+        check_effect_available(raw, None, kind="segment", what="段 2")
+    assert "段 2" in str(ei3.value) and "未知参数 amplitude" in str(ei3.value)
+
+
+def test_explicit_fxpresets_module_validates_params():
+    bad = EffectSpec(
+        "custom",
+        {
+            "module": "cutlens.fxpresets",
+            "callable": "ripple",
+            "amplitude": 12,
+        },
+    )
+    with pytest.raises(EffectError) as ei:
+        check_effect_available(bad, None, kind="segment", what="段 2 effects[1]")
+    msg = str(ei.value)
+    assert "段 2 effects[1]" in msg
+    assert "未知参数 amplitude" in msg
+    assert "amplitude_px" in msg
+
+    for params, needles in (
+        ({"amplitude_px": -3}, ("amplitude_px", ">= 0", "-3")),
+        ({"shimmer": 2}, ("shimmer", "[0, 1]")),
+        ({"center": [0.5]}, ("[x, y]",)),
+        ({"peak_t": "0.5"}, ("数字", "str")),
+    ):
+        spec = EffectSpec(
+            "custom",
+            {"module": "cutlens.fxpresets", "callable": "ripple", **params},
+        )
+        with pytest.raises(EffectError) as ei:
+            check_effect_available(spec, None, kind="segment", what="段 1")
+        for needle in needles:
+            assert needle in str(ei.value), (needle, str(ei.value))
+
+    good = EffectSpec(
+        "custom",
+        {
+            "module": "cutlens.fxpresets",
+            "callable": "ripple",
+            "center": [0.2, 0.5],
+            "amplitude_px": 12.0,
+            "peak_t": 0.0,
+        },
+    )
+    check_effect_available(good, None, kind="segment", what="段 1")
+    hook = resolve_segment_hook(good, None, what="段 1")
+    frame = _solid(GRAY)
+    out = hook(frame, 0.0, 0.0, {**_sctx(), "params": good.params, "duration": 1.0})
+    assert out.shape == frame.shape and out.dtype == np.uint8
+    assert not np.array_equal(out, frame)
+
+
+def test_load_custom_callable_validates_fxpreset_params():
+    spec = EffectSpec(
+        "custom",
+        {"module": "cutlens.fxpresets", "callable": "flash", "strength": 3},
+    )
+    with pytest.raises(EffectError) as ei:
+        load_custom_callable(spec, None, kind="segment")
+    msg = str(ei.value)
+    assert "strength" in msg and "[0, 1]" in msg
+
+
+def test_explicit_fxpresets_unknown_callable_lists_preset_names():
+    spec = EffectSpec(
+        "custom", {"module": "cutlens.fxpresets", "callable": "sparkle"}
+    )
+    with pytest.raises(EffectError) as ei:
+        check_effect_available(spec, None, kind="segment", what="段 1")
+    msg = str(ei.value)
+    assert "sparkle" in msg and "未知特效预设" in msg
+    for name in _PRESET_NAMES:
+        assert name in msg, name
+
+
+def test_handwritten_plugin_params_not_schema_validated(tmp_path):
+    _plugin_dir(tmp_path)
+    spec = normalize_effect_spec(
+        {
+            "type": "custom",
+            "params": {
+                "module": "fx_plugin.py",
+                "callable": "marker",
+                "anything": "goes",
+                "amplitude": -5,
+            },
+        },
+        kind="segment",
+    )
+    check_effect_available(spec, tmp_path, kind="segment", what="段 1")
+    hook = resolve_segment_hook(spec, tmp_path, what="段 1")
+    frame = _solid(GRAY)
+    out = hook(frame, 0.12, 0.3, {**_sctx(), "params": spec.params})
+    assert tuple(out[0, 0]) == (7, 200, 33)

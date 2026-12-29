@@ -129,12 +129,11 @@ TOPICS: dict[str, dict[str, str]] = {
     "fxkit": {
         "summary": "自定义特效预设简写与 fxkit 起步",
         "text": (
-            "段内预设简写（无需写模块）：\n"
+            "段内预设简写：\n"
             '{"type":"custom","start_t":0,"end_t":1.5,"params":{"preset":"ripple","amplitude_px":12}}\n'
-            "preset 自动解析为 module=cutlens.fxpresets、callable=预设名；"
-            "不能与 module/callable 同写；其余键原样进 ctx[\"params\"] 传给预设函数；"
-            "未知预设报错并列出可选名。\n"
-            "9 个预设（cutlens fx list 看说明/默认值，--json 全量）："
+            "preset 解析为 module=cutlens.fxpresets、callable=预设名；不能与 module/callable 同写；"
+            "其余键进 ctx[\"params\"]；未知预设报错并列出可选名；参数校验失败报错并列出可用参数。\n"
+            "10 个预设（cutlens fx list 看默认值，--json 全量）："
             "ripple(center,amplitude_px,wavelength_px,speed_hz,chroma_px,shimmer,falloff,peak_t)；"
             "shake(amplitude_px,frequency_hz,seed,rotation_deg)；"
             "zoom_pulse(amount,cycles_hz,count,center,phase)；"
@@ -143,13 +142,15 @@ TOPICS: dict[str, dict[str, str]] = {
             "grain(strength,seed,colorful)；"
             "rgb_split(amount_px,direction)；"
             "glitch(intensity,seed,band_height_px,rgb_shift_px)；"
-            "soft_glow(radius_px,strength,threshold)。\n"
-            "fxkit 工具（自写插件 from cutlens import fxkit）：easing/smoothstep/envelope、"
-            "coords、sample_bilinear/remap/warp、shift/translate/scale、radial_weight/"
+            "soft_glow(radius_px,strength,threshold)；"
+            "chain(steps：非空[{preset,params?}] 顺序叠加，禁嵌套)。\n"
+            'chain 示例：{"preset":"chain","steps":[{"preset":"zoom_pulse","params":{"count":2}},'
+            '{"preset":"grain","params":{"strength":0.08}}]}\n'
+            "fxkit 工具（from cutlens import fxkit）：easing/smoothstep/envelope、coords、"
+            "sample_bilinear/remap/warp、shift/translate/scale、radial_weight/"
             "vignette_mask/linear_gradient、parse_color/blend_add/blend_screen、noise/to_uint8。\n"
-            "工作流：cutlens fx list → cutlens fx new myfx.py [--preset ripple] 生成插件 → "
-            "把输出片段写进计划 effects → "
-            "cutlens preview plan.json --segment 1 --frames 48,300 --json 预览。"
+            "工作流：cutlens fx list → fx new myfx.py [--preset ripple] → 写进 effects → "
+            "preview plan.json --segment 1 --frames 48,300 --json。"
         ),
     },
     "music": {

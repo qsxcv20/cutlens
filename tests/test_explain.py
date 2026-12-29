@@ -198,6 +198,10 @@ def test_explain_key_topics_cover_real_parameters():
         "rgb_split",
         "glitch",
         "soft_glow",
+        "chain",
+        "steps",
+        "禁嵌套",
+        "chain 示例",
         "amplitude_px",
         "strength",
         "envelope",
@@ -214,6 +218,8 @@ def test_explain_key_topics_cover_real_parameters():
     ):
         assert key in fxkit_text, key
     assert "未知预设" in fxkit_text and "可选名" in fxkit_text
+    assert "校验" in fxkit_text and "可用参数" in fxkit_text
+    assert explain.TOPICS["fxkit"]["summary"] == "自定义特效预设简写与 fxkit 起步"
 
     music_text = explain.TOPICS["music"]["text"]
     for opt in (

@@ -39,7 +39,7 @@
 
 - 先查内建转场/effects 再考虑 `custom`；字符串 `transition_after:"素材id"` 是独立插片不缩短，对象 `{"overlap":..,"effect":..}` 才是真实重叠。`effects[].start_t/end_t` 是段源入点相对秒；最后一段不能重叠；主区间与重叠各 ≥1 帧。
 - 不可组合：同段 effects×matte、matte 段参与重叠、透明导出×重叠/effects。可组合：effects 与相邻重叠共存、`--snap-beats/--snap-motion` 与重叠/effects 同用（吸附后约束非法报 `PlanError`）。
-- 写 `custom` 先 `explain custom`；现成特效先 `explain fxkit` / `fx list`，优先 `preset` 或 `fx new` 脚手架，不重复手写：`module` 或段内 `preset`（→`fxpresets`/预设名，不可同写，仅段内）二选一、`callable` 默认 `apply`，点号名先试计划目录再按已装模块；段内 `fn(frame,t,u,ctx)` 返回同尺寸 uint8 RGB，异常/尺寸不符包 `EffectError`、渲染转 `PlanError` 并清半成品；dry-run/lint 只加载校验 callable，**本地 Python，只运行可信计划**；`preview` ctx 同实渲。
+- 写 `custom` 先 `explain custom`；现成特效先 `explain fxkit` / `fx list`（10 预设含 `chain`），优先 `preset` 或 `fx new` 脚手架，不重复手写：`module` 或段内 `preset`（→`fxpresets`/预设名，不可同写，仅段内）二选一、`callable` 默认 `apply`，点号名先试计划目录再按已装模块；**组合特效优先用 `chain`（顺序叠加，共享时间窗），参数写错 lint 会报可用参数；不要嵌套 `chain`**；预设参数（含显式 `module="cutlens.fxpresets"`）在 lint/preview/dry-run/render 校验类型/范围/枚举（未知键列可用参数），手写模块插件只浅校验；段内 `fn(frame,t,u,ctx)` 返回同尺寸 uint8 RGB，异常/尺寸不符包 `EffectError`、渲染转 `PlanError` 并清半成品；dry-run/lint 只加载校验 callable/参数、不跑回调，**本地 Python，只运行可信计划**；`preview` ctx 同实渲。
 - `mask_focus`：`width/height` 是画布比例（0.01..2）；`outside_opacity` 默认 .35（1 不压暗）；光晕/描边需 blur 与 strength 都 >0；大 blur 逐帧慢，先 dry-run。
 - `planar_replace`：四点须**凸四边形**（任意顺序归一 TL→TR→BR→BL），帧号=`round(t*fps-0.5)+frame_offset`，缺失帧透传；默认色键 `#008000`/hue 45/min_sat .25/min_val .25/min_area .001/smooth 5（非 ML，光照/遮挡/同色会漂）；`feather ≥1` 像素、`<1` 比例；只能作段内 effect（参数见 `explain planar_replace`）。
 - `preview`：`--frames` 是所选段源视频 0 基帧号（不是秒/成片帧号）；不编码视频、不写 cuts.json/快照；真实执行 custom（仅可信计划，ctx 同实渲）；一次一段、不渲染重叠转场。

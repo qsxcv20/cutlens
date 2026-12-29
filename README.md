@@ -46,7 +46,7 @@
 ### 这一轮为省 Token 做了什么（2026-12-28 优化）
 
 - **文档瘦身**：5 份技能文档 103,655 → 45,290 字符（UTF-8 字节 160KB → 53KB，−67%）；去掉批次变更史与重复段。
-- **`cutlens explain <topic>`**：14 个主题的紧凑参考（每条 ≤ 1200 字符），替代读 46k 字符 commands.md / 翻源码（如 `explain mask_focus` 948 字节；含 `explain custom` 自定义段内特效接口、`explain fxkit`）。
+- **`cutlens explain <topic>`**：14 个主题的紧凑参考（每条 ≤ 1200 字符），替代读 46k 字符 commands.md / 翻源码（如 `explain mask_focus` 948 字节；含 `explain custom` 自定义段内特效接口、`explain fxkit` 1194 字符）。
 - **`--brief` 精简输出档**：`render`/`qc`/`lint` 的文本与 `--json` 缩到核心键（render brief ≈350B、qc brief ≈200B，原 2.5–4.8KB）。
 - **`render --preflight --verify` 一键流程**：一次调用跑完 lint + repeats + dry-run 预检 → 渲染 → qc（含 `audio_check`）+ flow-check，替代 5–6 次工具往返；brief JSON 约 1.2KB。
 - **原生 `fade_in` / `black_head`**：消除“翻 44KB render.py 找淡入实现”一类源码挖掘（旧 taskB R3 单轮 7.05M → 新版 1.15M）。
@@ -418,8 +418,8 @@ uv run cutlens render plan.json -o final.mp4 -w .\ws --music bgm.mp3 --music-vol
   - 光晕/描边：`feather`（蒙版边缘羽化 px）；`halo_color/halo_blur/halo_strength`（圈外高斯扩散加色光晕）；`rim_color/rim_blur/rim_strength`（蒙版内缘描边高光）。模糊用 PIL GaussianBlur，加色/混合用 float32 numpy。
   - `shape=text`：`text`（支持 `\n`）、`font`（相对计划目录的字体路径或系统候选；默认候选 Windows msyh.ttc/simhei.ttf、macOS PingFang、Linux Noto，最终回退 Pillow 默认字体）、`font_size`（px，默认 140，按渲染时字号栅格化后缩放到 `width` 框）、`line_spacing`（字号比，默认 .08）。文字/图片蒙版自动按 `width` 等比缩放居中（`height` 给定时等比内接）。
   - `shape=image`：`image`（相对计划目录路径）；有透明通道用 alpha，否则用灰度亮度（白=聚焦）。
-- **`custom`**（插件）：`{"type":"custom","params":{"module":"fx_plugin.py","callable":"apply", ...任意参数...}}`。`module` 为相对 `plan_path` 目录的 `.py`（先在计划目录找同名点分模块文件/包，再按已安装模块导入；相对路径但未知 plan_path 报错）；`callable` 默认 `apply`。转场用 `fn(out_frame, in_frame, u, ctx)`、段内用 `fn(frame, t, u, ctx)`，返回 numpy uint8 RGB 同尺寸帧；参数可从 `ctx["params"]` 读。**安全边界：插件会在渲染时执行本地 Python 代码，只应运行可信计划**。`dry-run`/`lint` 只做浅校验（模块可加载、callable 存在、字体/图片文件存在），不执行逐帧回调；渲染时回调抛异常或返回非 uint8/错形状会转成含模块与 callable 名的中文 `PlanError`，清理半成品 part，不留残缺成片。
-- **M81/M82 特效**：新增 `cutlens.fxkit`（18 工具 + `HELP`）与 `cutlens.fxpresets`（9 个段内预设 + `PRESETS`）；段内 `custom` 可写 `preset` 简写（解析为 `cutlens.fxpresets`/预设名；不能同写 `module/callable`；仅段内）；新增 `fx list|new`、`explain fxkit`（详见 commands.md）。
+- **`custom`**（插件）：`{"type":"custom","params":{"module":"fx_plugin.py","callable":"apply", ...任意参数...}}`。`module` 为相对 `plan_path` 目录的 `.py`（先在计划目录找同名点分模块文件/包，再按已安装模块导入；相对路径但未知 plan_path 报错）；`callable` 默认 `apply`。转场用 `fn(out_frame, in_frame, u, ctx)`、段内用 `fn(frame, t, u, ctx)`，返回 numpy uint8 RGB 同尺寸帧；参数可从 `ctx["params"]` 读。**安全边界：插件会在渲染时执行本地 Python 代码，只应运行可信计划**。`dry-run`/`lint` 不执行逐帧回调（手写插件只做浅校验：模块可加载、callable 存在、字体/图片文件存在）；`module` 为 `cutlens.fxpresets`（含 `params.preset` 简写）时另按预设 schema 校验参数（见下条），手写 `.py` 插件不受影响；渲染时回调抛异常或返回非 uint8/错形状会转成含模块与 callable 名的中文 `PlanError`，清理半成品 part，不留残缺成片。
+- **M81/M82 特效**：新增 `cutlens.fxkit`（18 工具 + `HELP`）与 `cutlens.fxpresets`（10 个段内预设 + `PRESETS`，含组合链 `chain`：`steps:[{preset,params?}]` 同一时间窗顺序叠加、禁嵌套）；段内 `custom` 可写 `preset` 简写（解析为 `cutlens.fxpresets`/预设名；不能同写 `module/callable`；仅段内）；预设参数（含显式 `module="cutlens.fxpresets"`）在 lint/preview/dry-run/render 按类型化 schema 校验（未知键列可用参数，类型/范围/枚举报中文错误；`chain` 递归校验子步骤并拒未知键；手写插件不变）；新增 `fx list|new`、`explain fxkit`（1194 字符；详见 commands.md）。
 
 #### 7.3 编排、元数据与错误契约
 

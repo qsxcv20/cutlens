@@ -33,6 +33,9 @@ module 相对计划目录（.py 文件）或已安装模块名；转场回调 fn
 段内预设简写：{"type": "custom", "params": {"preset": "ripple", "amplitude_px": 12}}
 （无需 module/callable）自动规范为 module="cutlens.fxpresets"、callable=预设名，
 其余键原样进 ctx["params"] 传给预设函数；preset 与 module/callable 互斥。
+module 指向 cutlens.fxpresets（预设简写或显式 module+callable）时，预检/加载会按
+fxpresets 参数模式校验类型/范围/枚举（未知参数列可用列表），错误即 EffectError；
+自写 module/callable 插件不做此校验。
 自定义插件会在渲染时执行本地 Python 代码，只应运行可信的计划。
 """
 
@@ -788,12 +791,58 @@ def _load_module(module: str, plan_dir: Path | None) -> Any:
     return mod
 
 
+def _load_fxpreset_callable(
+    effect: EffectSpec, *, what: str = ""
+) -> Callable[..., Any] | None:
+    """module 为 cutlens.fxpresets 时校验预设名与参数并返回封装后的预设回调。"""
+    module = effect.params.get("module")
+    if not isinstance(module, str) or module.strip() != _PRESET_MODULE:
+        return None
+    from cutlens.fxpresets import PRESETS, PresetParamError, validate_preset
+
+    prefix = f"{what}：" if what else ""
+    raw_name = effect.params.get("callable") or "apply"
+    key = (
+        raw_name.strip().lower().replace("-", "_")
+        if isinstance(raw_name, str)
+        else ""
+    )
+    if not key or key not in PRESETS:
+        raise EffectError(
+            f"{prefix}未知特效预设 {raw_name!r}（可选 {'/'.join(PRESETS)}；"
+            "查看参数用 cutlens fx list）"
+        )
+    try:
+        normalized = validate_preset(key, effect.params)
+    except PresetParamError as e:
+        raise EffectError(f"{prefix}{e}") from e
+    preset_fn = PRESETS[key]["fn"]
+
+    def call(frame: np.ndarray, t: float, u: float, ctx: dict[str, Any]) -> np.ndarray:
+        call_ctx = dict(ctx) if isinstance(ctx, dict) else {}
+        raw_params = call_ctx.get("params")
+        if isinstance(raw_params, dict):
+            try:
+                params = validate_preset(key, raw_params)
+            except PresetParamError as e:
+                raise EffectError(f"{prefix}{e}") from e
+        else:
+            params = dict(normalized)
+        call_ctx["params"] = params
+        return preset_fn(frame, t, u, call_ctx)
+
+    return call
+
+
 def load_custom_callable(
-    effect: EffectSpec, plan_dir: Path | None, *, kind: str
+    effect: EffectSpec, plan_dir: Path | None, *, kind: str, what: str = ""
 ) -> Callable[..., Any]:
     if effect.type != "custom":
         raise EffectError("load_custom_callable 只接受 custom 效果")
-    effect = _custom_spec_with_preset(effect, kind=kind)
+    effect = _custom_spec_with_preset(effect, kind=kind, what=what or "自定义特效")
+    preset_fn = _load_fxpreset_callable(effect, what=what)
+    if preset_fn is not None:
+        return preset_fn
     module = str(effect.params.get("module") or "")
     fn_name = str(effect.params.get("callable") or "apply")
     mod = _load_module(module, plan_dir)
@@ -1681,7 +1730,7 @@ def resolve_transition_hook(
     """返回 fn(out_frame, in_frame, u, ctx) -> uint8 RGB；自定义插件在调用期校验输出。"""
     if effect.type == "custom":
         effect = _custom_spec_with_preset(effect, kind="transition", what=what)
-        fn = load_custom_callable(effect, plan_dir, kind="transition")
+        fn = load_custom_callable(effect, plan_dir, kind="transition", what=what)
 
         def custom(out_frame: np.ndarray, in_frame: np.ndarray, u: float, ctx: dict[str, Any]) -> np.ndarray:
             try:
@@ -1719,7 +1768,7 @@ def resolve_segment_hook(
     """返回 fn(frame, t, u, ctx) -> uint8 RGB；自定义插件在调用期校验输出。"""
     if effect.type == "custom":
         effect = _custom_spec_with_preset(effect, kind="segment", what=what)
-        fn = load_custom_callable(effect, plan_dir, kind="segment")
+        fn = load_custom_callable(effect, plan_dir, kind="segment", what=what)
 
         def custom(frame: np.ndarray, t: float, u: float, ctx: dict[str, Any]) -> np.ndarray:
             try:

@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -283,7 +286,8 @@ def test_fx_list_json_schema_and_content():
     assert set(data) == {"schema_version", "ok", "presets", "helpers"}
     assert data["schema_version"] == 1 and data["ok"] is True
     assert [p["name"] for p in data["presets"]] == ALL_PRESETS
-    assert len(data["presets"]) == 9
+    assert len(data["presets"]) == 10
+    assert "chain" in ALL_PRESETS
     for p in data["presets"]:
         assert set(p) == {"name", "summary", "params"}
         spec = fxpresets.PRESETS[p["name"]]
@@ -295,6 +299,11 @@ def test_fx_list_json_schema_and_content():
     ripple = next(p for p in data["presets"] if p["name"] == "ripple")
     assert ripple["params"]["amplitude_px"]["default"] == 9.0
     assert ripple["params"]["center"]["default"] == [0.5, 0.5]
+    chain = next(p for p in data["presets"] if p["name"] == "chain")
+    assert set(chain["params"]) == {"steps"}
+    assert chain["params"]["steps"]["default"] == []
+    doc = chain["params"]["steps"]["doc"]
+    assert "preset" in doc and "params" in doc and "chain" in doc
     ripple_keys = set(ripple["params"])
     assert {
         "center",
@@ -345,6 +354,7 @@ def test_fx_list_text_compact_and_complete():
     for helper in fxkit.HELP:
         assert helper in out
     assert "fx list" in out and "fx new" in out and "preview" in out
+    assert "chain" in out and "steps" in out and "特效预设 10 个" in out
 
 
 # ---------------------------------------------------------------------------
@@ -480,8 +490,15 @@ def test_fx_new_preset_wrappers_all_execute(tmp_path, name):
     assert data["preset"] == name
     src = path.read_text(encoding="utf-8")
     assert f"fxpresets.{name}" in src
+    params = {"module": path.name, "callable": "apply"}
+    if name == "chain":
+        # chain 必填 steps：在计划 params 里给出合法步骤
+        params["steps"] = [
+            {"preset": "zoom_pulse", "params": {"count": 2}},
+            {"preset": "grain", "params": {"strength": 0.1}},
+        ]
     spec = normalize_effect_spec(
-        {"type": "custom", "params": {"module": path.name, "callable": "apply"}},
+        {"type": "custom", "params": params},
         kind="segment",
     )
     hook = resolve_segment_hook(spec, tmp_path)
@@ -492,6 +509,39 @@ def test_fx_new_preset_wrappers_all_execute(tmp_path, name):
     ref = fxpresets.PRESETS[name]["fn"](
         frame, 0.5, 0.5, {**ctx, "params": dict(spec.params)}
     )
+    assert np.array_equal(out, ref)
+    if name == "chain":
+        assert not np.array_equal(out, frame)
+
+
+def test_fx_new_preset_chain_wrapper_runs_with_steps_override(tmp_path):
+    out_path = tmp_path / "chain_fx.py"
+    res = runner.invoke(
+        app, ["fx", "new", str(out_path), "--preset", "chain", "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["preset"] == "chain"
+    src = out_path.read_text(encoding="utf-8")
+    assert "fxpresets.chain" in src and "'steps'" in src
+    params = {
+        "module": "chain_fx.py",
+        "callable": "apply",
+        "steps": [
+            {"preset": "zoom_pulse", "params": {"count": 2}},
+            {"preset": "grain", "params": {"strength": 0.1}},
+        ],
+    }
+    spec = normalize_effect_spec(
+        {"type": "custom", "params": params}, kind="segment"
+    )
+    hook = resolve_segment_hook(spec, tmp_path)
+    frame = _frame(96, 64)
+    ctx = _ctx(params=spec.params, w=96, h=64, plan_dir=tmp_path)
+    out = hook(frame, 0.5, 0.5, ctx)
+    assert out.shape == frame.shape and out.dtype == np.uint8
+    assert not np.array_equal(out, frame)
+    ref = fxpresets.chain(frame, 0.5, 0.5, {**ctx, "params": dict(spec.params)})
     assert np.array_equal(out, ref)
 
 
@@ -672,6 +722,205 @@ def test_lint_accepts_preset_shorthand_plan(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# 预设参数校验：lint / preview
+# ---------------------------------------------------------------------------
+
+
+def _write_preset_plan(
+    tmp_path: Path, name: str, video: str, params_list: list[dict]
+) -> Path:
+    plan = {
+        "video": video,
+        "intent": "预设参数校验",
+        "style": "full_clip",
+        "segments": [
+            {
+                "start_t": 0.0,
+                "end_t": 2.0,
+                "reason": "预设参数校验",
+                "effects": [
+                    {
+                        "type": "custom",
+                        "start_t": 0.0,
+                        "end_t": 1.0,
+                        "params": params,
+                    }
+                    for params in params_list
+                ],
+            }
+        ],
+    }
+    plan_path = tmp_path / name
+    plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    return plan_path
+
+
+def _lint_messages(plan_path: Path) -> tuple[int, str]:
+    res = runner.invoke(
+        app, ["lint", str(plan_path), "--style", "full_clip", "--json"]
+    )
+    data = json.loads(res.stdout)
+    messages = " ".join(str(f.get("message", "")) for f in data.get("findings", []))
+    return res.exit_code, messages
+
+
+@pytest.mark.parametrize(
+    ("params", "needles"),
+    [
+        (
+            {"preset": "ripple", "amplitude": 12},
+            ("未知参数 amplitude", "可用", "amplitude_px", "wavelength_px"),
+        ),
+        ({"preset": "ripple", "amplitude_px": -5}, ("amplitude_px", ">= 0", "-5")),
+        ({"preset": "ripple", "center": [0.5]}, ("[x, y]",)),
+        ({"preset": "flash", "strength": 2}, ("strength", "[0, 1]")),
+        (
+            {"preset": "rgb_split", "direction": "diagonal"},
+            ("diagonal", "radial/horizontal/vertical"),
+        ),
+        ({"preset": "grain", "colorful": 1}, ("布尔值", "int")),
+    ],
+)
+def test_lint_rejects_preset_bad_params(tmp_path, params, needles):
+    plan_path = _write_preset_plan(tmp_path, "bad.json", "v.mp4", [params])
+    code, messages = _lint_messages(plan_path)
+    assert code == 3
+    for needle in needles:
+        assert needle in messages, (needle, messages)
+
+
+def test_lint_explicit_fxpresets_module_param_validation(tmp_path):
+    bad = _write_preset_plan(
+        tmp_path,
+        "bad_explicit.json",
+        "v.mp4",
+        [{"module": "cutlens.fxpresets", "callable": "ripple", "amplitude": 8}],
+    )
+    code, messages = _lint_messages(bad)
+    assert code == 3
+    assert "未知参数 amplitude" in messages and "amplitude_px" in messages
+    for key in fxpresets.PRESETS["ripple"]["params"]:
+        assert key in messages, key
+
+    good = _write_preset_plan(
+        tmp_path,
+        "good_explicit.json",
+        "v.mp4",
+        [
+            {
+                "module": "cutlens.fxpresets",
+                "callable": "ripple",
+                "center": [0.2, 0.5],
+                "amplitude_px": 12,
+                "peak_t": 0.0,
+            }
+        ],
+    )
+    code2, messages2 = _lint_messages(good)
+    assert code2 == 0, messages2
+
+
+def _make_preview_clip(tmp_path: Path) -> Path:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("本机没有 ffmpeg")
+    w, h, n, fps = 160, 90, 12, 10.0
+    frames = []
+    for i in range(n):
+        arr = np.empty((h, w, 3), dtype=np.uint8)
+        arr[:] = (min(255, i * 20), 60, 120)
+        frames.append(arr)
+    raw = b"".join(np.ascontiguousarray(f).tobytes() for f in frames)
+    path = tmp_path / "clip.mp4"
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{w}x{h}",
+            "-r",
+            f"{fps:g}",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "8",
+            str(path),
+        ],
+        input=raw,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")[:400]
+    return path
+
+
+def test_preview_rejects_preset_typo_param_and_accepts_valid_plan(tmp_path):
+    clip = _make_preview_clip(tmp_path)
+    bad = _write_preset_plan(
+        tmp_path,
+        "bad_preview.json",
+        str(clip),
+        [{"preset": "ripple", "amplitude": 12}],
+    )
+    res = runner.invoke(
+        app, ["preview", str(bad), "--segment", "1", "--frames", "0", "--json"]
+    )
+    assert res.exit_code == 1, res.output
+    payload = json.loads([ln for ln in res.stdout.splitlines() if ln.strip()][-1])
+    assert payload["ok"] is False
+    err = payload["error"]
+    assert err["code"] == "PREVIEW_FX_FAILED"
+    assert "未知参数 amplitude" in err["message"]
+    assert "amplitude_px" in err["message"]
+    assert "wavelength_px" in err["message"]
+    assert "段 1 effects[1]" in err["message"]
+
+    good = _write_preset_plan(
+        tmp_path,
+        "good_preview.json",
+        str(clip),
+        [
+            {
+                "preset": "ripple",
+                "center": [0.2, 0.5],
+                "amplitude_px": 12.0,
+                "peak_t": 0.0,
+            }
+        ],
+    )
+    sheet = tmp_path / "good.jpg"
+    ok = runner.invoke(
+        app,
+        [
+            "preview",
+            str(good),
+            "--segment",
+            "1",
+            "--frames",
+            "0",
+            "--sheet",
+            str(sheet),
+            "--json",
+        ],
+    )
+    assert ok.exit_code == 0, ok.output
+    good_data = json.loads([ln for ln in ok.stdout.splitlines() if ln.strip()][-1])
+    assert good_data["ok"] is True
+    assert good_data["sheet"] == str(sheet.resolve())
+
+
+# ---------------------------------------------------------------------------
 # explain fxkit
 # ---------------------------------------------------------------------------
 
@@ -683,6 +932,9 @@ def test_explain_fxkit_topic_covers_shorthand_presets_and_workflow():
     assert len(text) <= 1200
     assert '"preset":"ripple"' in text
     assert "cutlens.fxpresets" in text
+    assert '"preset":"chain"' in text
+    assert "steps" in text and "chain 示例" in text
+    assert "可用参数" in text and "未知预设" in text and "可选名" in text
     for name in ALL_PRESETS:
         assert name in text, name
     for needle in (
@@ -699,8 +951,165 @@ def test_explain_fxkit_topic_covers_shorthand_presets_and_workflow():
     ):
         assert needle in text, needle
     assert len(explain.TOPICS["fxkit"]["summary"]) <= 40
+    assert explain.TOPICS["fxkit"]["summary"] == "自定义特效预设简写与 fxkit 起步"
 
     as_json = runner.invoke(app, ["explain", "fxkit", "--json"])
     assert as_json.exit_code == 0, as_json.output
     data = json.loads(as_json.stdout)
     assert data == {"ok": True, "topic": "fxkit", "text": explain.TOPICS["fxkit"]["text"]}
+
+
+# ---------------------------------------------------------------------------
+# chain 组合链：lint / preview / 显式 module+callable
+# ---------------------------------------------------------------------------
+
+CHAIN_PLAN_PARAMS = {
+    "preset": "chain",
+    "steps": [
+        {"preset": "zoom_pulse", "params": {"amount": 0.06, "count": 2}},
+        {"preset": "soft_glow", "params": {"strength": 0.4}},
+        {"preset": "grain", "params": {"strength": 0.08}},
+    ],
+}
+
+
+def test_lint_accepts_chain_shorthand_and_explicit_module(tmp_path):
+    chain_plan = _write_preset_plan(
+        tmp_path, "chain.json", "v.mp4", [CHAIN_PLAN_PARAMS]
+    )
+    code, messages = _lint_messages(chain_plan)
+    assert code == 0, messages
+
+    explicit = _write_preset_plan(
+        tmp_path,
+        "chain_explicit.json",
+        "v.mp4",
+        [
+            {
+                "module": "cutlens.fxpresets",
+                "callable": "chain",
+                "steps": CHAIN_PLAN_PARAMS["steps"],
+            }
+        ],
+    )
+    code2, messages2 = _lint_messages(explicit)
+    assert code2 == 0, messages2
+
+
+@pytest.mark.parametrize(
+    ("steps", "needles"),
+    [
+        ([], ("steps", "不能为空")),
+        (
+            [{"preset": "chain", "params": {"steps": [{"preset": "grain"}]}}],
+            ("禁止嵌套", "chain"),
+        ),
+        ([{"preset": "sparkle"}], ("sparkle", "未知预设", "ripple")),
+        (
+            [{"preset": "ripple", "params": {"amplitude": 12}}],
+            (
+                "未知参数 amplitude",
+                "可用",
+                "amplitude_px",
+                "wavelength_px",
+                "steps[0]",
+            ),
+        ),
+        (
+            [{"preset": "ripple", "name": "x"}],
+            ("未知键 name", "preset", "params"),
+        ),
+        ([{"preset": "flash", "params": {"strength": 2}}], ("strength", "[0, 1]")),
+    ],
+)
+def test_lint_rejects_bad_chain_steps(tmp_path, steps, needles):
+    plan_path = _write_preset_plan(
+        tmp_path,
+        "bad_chain.json",
+        "v.mp4",
+        [{"preset": "chain", "steps": steps}],
+    )
+    code, messages = _lint_messages(plan_path)
+    assert code == 3
+    for needle in needles:
+        assert needle in messages, (needle, messages)
+
+
+def test_lint_rejects_chain_missing_steps_and_bad_explicit(tmp_path):
+    plan_path = _write_preset_plan(
+        tmp_path, "no_chain_steps.json", "v.mp4", [{"preset": "chain"}]
+    )
+    code, messages = _lint_messages(plan_path)
+    assert code == 3
+    assert "steps" in messages and ("必填" in messages or "不能为空" in messages)
+
+    explicit_bad = _write_preset_plan(
+        tmp_path,
+        "explicit_chain_bad.json",
+        "v.mp4",
+        [
+            {
+                "module": "cutlens.fxpresets",
+                "callable": "chain",
+                "steps": [{"preset": "ripple", "params": {"amplitude": 8}}],
+            }
+        ],
+    )
+    code2, messages2 = _lint_messages(explicit_bad)
+    assert code2 == 3
+    assert "未知参数 amplitude" in messages2 and "amplitude_px" in messages2
+    assert "wavelength_px" in messages2
+
+
+def test_preview_accepts_chain_and_rejects_bad_chain_step(tmp_path):
+    clip = _make_preview_clip(tmp_path)
+    bad = _write_preset_plan(
+        tmp_path,
+        "bad_chain_preview.json",
+        str(clip),
+        [
+            {
+                "preset": "chain",
+                "steps": [
+                    {"preset": "zoom_pulse", "params": {"count": 2}},
+                    {"preset": "ripple", "params": {"amplitude": 12}},
+                ],
+            }
+        ],
+    )
+    res = runner.invoke(
+        app, ["preview", str(bad), "--segment", "1", "--frames", "0", "--json"]
+    )
+    assert res.exit_code == 1, res.output
+    payload = json.loads([ln for ln in res.stdout.splitlines() if ln.strip()][-1])
+    assert payload["ok"] is False
+    err = payload["error"]
+    assert err["code"] == "PREVIEW_FX_FAILED"
+    assert "未知参数 amplitude" in err["message"]
+    assert "amplitude_px" in err["message"]
+    assert "wavelength_px" in err["message"]
+    assert "steps[1]" in err["message"]
+    assert "段 1 effects[1]" in err["message"]
+
+    good = _write_preset_plan(
+        tmp_path, "good_chain_preview.json", str(clip), [CHAIN_PLAN_PARAMS]
+    )
+    sheet = tmp_path / "chain.jpg"
+    ok = runner.invoke(
+        app,
+        [
+            "preview",
+            str(good),
+            "--segment",
+            "1",
+            "--frames",
+            "0",
+            "--sheet",
+            str(sheet),
+            "--json",
+        ],
+    )
+    assert ok.exit_code == 0, ok.output
+    data = json.loads([ln for ln in ok.stdout.splitlines() if ln.strip()][-1])
+    assert data["ok"] is True
+    assert data["sheet"] == str(sheet.resolve())

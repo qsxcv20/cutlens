@@ -10,8 +10,12 @@ PRESETS[name]["params"] 的 default），返回同形状 uint8 RGB 帧；参数�
                                  "callable": "ripple", "amplitude_px": 12}}
 2. 代码里取注册表：spec = get_preset("ripple")；out = spec["fn"](frame, t, u, ctx)。
 
-PRESETS = {name: {"summary": 一行说明, "params": {key: {"default": ..., "doc": ...}},
-                  "fn": callable}}；get_preset(name) 返回该字典（未知名称抛 KeyError）。
+PRESETS = {name: {"summary": 一行说明, "params": {key: {"default": ..., "doc": ...,
+                  "type": ..., ...约束}}, "fn": callable}}；get_preset(name) 返回该
+字典（未知名称抛 KeyError）。validate_preset(name, params) 校验计划参数并返回规范化
+副本（补齐默认值；未知键/类型/范围/枚举错误抛 PresetParamError，中文消息）。
+chain 为组合预设：steps 必填非空，按顺序在同一 t/u/duration 窗口内执行子预设并递归
+校验子参数（禁止嵌套 chain）。
 """
 
 from __future__ import annotations
@@ -30,177 +34,519 @@ _PRESET_PARAMS: dict[str, dict[str, dict[str, Any]]] = {
         "center": {
             "default": [0.5, 0.5],
             "doc": "波纹中心，归一化 [x, y]（按画面宽高取比例）。",
+            "type": "list2",
         },
         "amplitude_px": {
             "default": 9.0,
             "doc": "径向位移幅度（像素，按 1280p 高度计，实际乘 frame_h/1280）。",
+            "type": "number",
+            "min": 0.0,
         },
         "wavelength_px": {
             "default": 90.0,
             "doc": "波纹环波长（像素，按 1280p 高度计）。",
+            "type": "number",
+            "min": 0.0,
+            "min_exclusive": True,
         },
         "speed_hz": {
             "default": 1.6,
             "doc": "径向行波频率（每秒环数，负值向内收）。",
+            "type": "number",
         },
         "chroma_px": {
             "default": 1.2,
             "doc": "RGB 径向色散像素（R 外扩、B 内收，按 1280p 高度计）。",
+            "type": "number",
+            "min": 0.0,
         },
         "shimmer": {
             "default": 0.045,
             "doc": "波峰高光强度（占满幅比例 0..1）。",
+            "type": "number",
+            "min": 0.0,
+            "max": 1.0,
         },
         "falloff": {
             "default": 0.55,
             "doc": "高斯衰减半径（占画面半对角线比例）。",
+            "type": "number",
+            "min": 0.0,
+            "min_exclusive": True,
         },
         "peak_t": {
             "default": None,
             "doc": "幅度峰值时刻（秒）；None 取 effect 时长的 55%。",
+            "type": "number",
+            "min": 0.0,
+            "nullable": True,
         },
     },
     "shake": {
         "amplitude_px": {
             "default": 8.0,
             "doc": "平移抖动峰值幅度（像素）。",
+            "type": "number",
+            "min": 0.0,
         },
         "frequency_hz": {
             "default": 8.0,
             "doc": "抖动基础频率（Hz）。",
+            "type": "number",
+            "min": 0.0,
         },
         "seed": {
             "default": 0,
             "doc": "整数随机种子，决定平滑运动的相位组合。",
+            "type": "int",
         },
         "rotation_deg": {
             "default": 0.0,
             "doc": "可选旋转抖动峰值角度（度）；0 只平移不旋转。",
+            "type": "number",
         },
     },
     "zoom_pulse": {
         "amount": {
             "default": 0.06,
-            "doc": "缩放脉冲幅度（0.06 即最大放大 6%）。",
+            "doc": "缩放脉冲幅度（0.06 即最大放大 6%，允许 -1..5）。",
+            "type": "number",
+            "min": -1.0,
+            "max": 5.0,
         },
         "cycles_hz": {
             "default": 1.0,
             "doc": "每秒脉冲次数（count 未设置时生效）。",
+            "type": "number",
+            "min": 0.0,
+            "min_exclusive": True,
         },
         "count": {
             "default": None,
             "doc": "整个 effect 时长内的脉冲次数；设置后覆盖 cycles_hz。",
+            "type": "number",
+            "min": 0.0,
+            "min_exclusive": True,
+            "nullable": True,
         },
         "center": {
             "default": [0.5, 0.5],
             "doc": "缩放中心，归一化 [x, y]。",
+            "type": "list2",
         },
         "phase": {
             "default": 0.0,
             "doc": "相位偏移（周期数）。",
+            "type": "number",
         },
     },
     "flash": {
         "color": {
             "default": "#ffffff",
             "doc": "闪光颜色（#rrggbb 或 (r, g, b)）。",
+            "type": "color",
         },
         "strength": {
             "default": 0.6,
             "doc": "峰值滤色强度（0..1）。",
+            "type": "number",
+            "min": 0.0,
+            "max": 1.0,
         },
         "peak_t": {
             "default": None,
             "doc": "峰值时刻（秒）；None 取 effect 时长的 50%。",
+            "type": "number",
+            "min": 0.0,
+            "nullable": True,
         },
         "attack": {
             "default": None,
             "doc": "上升段时长（秒）；None 从 t=0 开始升。",
+            "type": "number",
+            "min": 0.0,
+            "nullable": True,
         },
         "release": {
             "default": None,
             "doc": "回落段时长（秒）；None 一直降到 effect 结束。",
+            "type": "number",
+            "min": 0.0,
+            "nullable": True,
         },
         "easing": {
             "default": "smoothstep",
             "doc": "包络缓动名（同 fxkit.easing 的模式）。",
+            "type": "str-enum",
+            "choices": fxkit.EASINGS,
         },
     },
     "vignette": {
         "strength": {
             "default": 0.6,
             "doc": "暗角强度（0..1）。",
+            "type": "number",
+            "min": 0.0,
+            "max": 1.0,
         },
         "radius": {
             "default": 0.65,
             "doc": "开始变暗的归一化半径（角点为 1）。",
+            "type": "number",
+            "min": 0.0,
         },
         "softness": {
             "default": 0.45,
             "doc": "暗角过渡带宽度（归一化单位）。",
+            "type": "number",
+            "min": 0.0,
         },
         "color": {
             "default": "#000000",
             "doc": "暗角颜色（#rrggbb 或 (r, g, b)）。",
+            "type": "color",
         },
     },
     "grain": {
         "strength": {
             "default": 0.1,
             "doc": "颗粒噪声幅度（占满幅 0..1）。",
+            "type": "number",
+            "min": 0.0,
+            "max": 1.0,
         },
         "seed": {
             "default": 0,
             "doc": "整数种子，与 ctx.frame_index 混合生成逐帧噪声。",
+            "type": "int",
         },
         "colorful": {
             "default": False,
             "doc": "True 为独立 RGB 彩噪，False 为单色颗粒。",
+            "type": "bool",
         },
     },
     "rgb_split": {
         "amount_px": {
             "default": 4.0,
             "doc": "通道分离像素（R/B 反向错位）。",
+            "type": "number",
+            "min": 0.0,
         },
         "direction": {
             "default": "radial",
             "doc": "分离方向：radial / horizontal / vertical。",
+            "type": "str-enum",
+            "choices": _RGB_DIRECTIONS,
         },
     },
     "glitch": {
         "intensity": {
             "default": 0.6,
             "doc": "故障强度（0..1）；0 关闭。",
+            "type": "number",
+            "min": 0.0,
+            "max": 1.0,
         },
         "seed": {
             "default": 0,
             "doc": "整数种子，与 ctx.frame_index 决定逐帧故障状态。",
+            "type": "int",
         },
         "band_height_px": {
             "default": 12.0,
             "doc": "水平撕裂带高度（像素）。",
+            "type": "number",
+            "min": 0.0,
+            "min_exclusive": True,
         },
         "rgb_shift_px": {
             "default": 6.0,
             "doc": "RGB 水平错位峰值（像素）。",
+            "type": "number",
+            "min": 0.0,
         },
     },
     "soft_glow": {
         "radius_px": {
             "default": 12.0,
             "doc": "辉光模糊半径（像素）；<= 0 关闭。",
+            "type": "number",
+            "min": 0.0,
         },
         "strength": {
             "default": 0.5,
             "doc": "辉光滤色强度（0..1）。",
+            "type": "number",
+            "min": 0.0,
+            "max": 1.0,
         },
         "threshold": {
             "default": 0.65,
             "doc": "起辉亮度阈值（0..1，按亮度百分比）。",
+            "type": "number",
+            "min": 0.0,
+            "max": 1.0,
+        },
+    },
+    "chain": {
+        "steps": {
+            "default": [],
+            "doc": "按顺序执行的步骤列表（必填非空）：每项仅含 preset（子预设名，禁 chain）"
+            "与可选 params 对象；子参数按对应预设模式递归校验。",
+            "type": "steps",
+            "required": True,
         },
     },
 }
+
+
+class PresetParamError(ValueError):
+    """预设参数校验错误（消息面向计划作者，可直接行动）。"""
+
+
+_CONTROL_KEYS = ("module", "callable", "preset")
+_TYPE_EXPECTATIONS = {
+    "number": "数字（number）",
+    "int": "整数（int）",
+    "bool": "布尔值 true/false",
+    "list2": " [x, y] 两个数字",
+    "color": "合法颜色（#rrggbb 或 [r, g, b]）",
+    "steps": "步骤列表（非空数组，每项 {preset, params?}）",
+}
+
+
+def _type_error(label: str, meta: dict[str, Any], value: Any) -> PresetParamError:
+    typ = meta.get("type", "number")
+    if typ in ("enum", "str-enum"):
+        expected = f"字符串选项（可选 {'/'.join(meta.get('choices', ()))}）"
+    else:
+        expected = _TYPE_EXPECTATIONS.get(typ, str(typ))
+    return PresetParamError(
+        f"{label} 必须是{expected}，当前 {type(value).__name__} {value!r}"
+    )
+
+
+def _range_text(meta: dict[str, Any]) -> str:
+    lo, hi = meta.get("min"), meta.get("max")
+    lo_open = bool(meta.get("min_exclusive"))
+    if lo is not None and hi is not None:
+        return f"{'(' if lo_open else '['}{float(lo):g}, {float(hi):g}]"
+    if lo is not None:
+        return f"{'>' if lo_open else '>='} {float(lo):g}"
+    if hi is not None:
+        return f"<= {float(hi):g}"
+    return ""
+
+
+def _check_number_range(label: str, meta: dict[str, Any], value: float) -> None:
+    lo, hi = meta.get("min"), meta.get("max")
+    lo_open = bool(meta.get("min_exclusive"))
+    bad = False
+    if lo is not None:
+        bad = value <= lo if lo_open else value < lo
+    if not bad and hi is not None:
+        bad = value > hi
+    if bad:
+        raise PresetParamError(
+            f"{label} 超出允许范围 {_range_text(meta)}（当前 {value:g}）"
+        )
+
+
+def _validate_number(label: str, meta: dict[str, Any], value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _type_error(label, meta, value)
+    f = float(value)
+    if not math.isfinite(f):
+        raise PresetParamError(f"{label} 必须是有限数字（当前 {value!r}）")
+    _check_number_range(label, meta, f)
+    return f
+
+
+def _validate_int(label: str, meta: dict[str, Any], value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _type_error(label, meta, value)
+    _check_number_range(label, meta, float(value))
+    return int(value)
+
+
+def _validate_bool(label: str, meta: dict[str, Any], value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise _type_error(label, meta, value)
+    return value
+
+
+def _validate_list2(label: str, meta: dict[str, Any], value: Any) -> list[float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise _type_error(label, meta, value)
+    out: list[float] = []
+    for idx, item in enumerate(value):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise PresetParamError(
+                f"{label}[{idx}] 必须是数字，当前 {type(item).__name__} {item!r}"
+            )
+        f = float(item)
+        if not math.isfinite(f):
+            raise PresetParamError(
+                f"{label}[{idx}] 必须是有限数字（当前 {item!r}）"
+            )
+        out.append(f)
+    return out
+
+
+def _validate_color(label: str, meta: dict[str, Any], value: Any) -> str:
+    if isinstance(value, bool):
+        raise _type_error(label, meta, value)
+    try:
+        r, g, b = fxkit.parse_color(value)
+    except (TypeError, ValueError) as exc:
+        raise PresetParamError(
+            f"{label} 必须是合法颜色（#rrggbb 或 [r, g, b]），"
+            f"当前 {type(value).__name__} {value!r}：{exc}"
+        ) from exc
+    channels = [min(255, max(0, round(c))) for c in (r, g, b)]
+    return f"#{channels[0]:02x}{channels[1]:02x}{channels[2]:02x}"
+
+
+def _validate_enum(label: str, meta: dict[str, Any], value: Any) -> str:
+    choices = tuple(meta.get("choices") or ())
+    if not isinstance(value, str):
+        raise _type_error(label, meta, value)
+    s = value.strip().lower()
+    if s not in choices:
+        raise PresetParamError(
+            f"{label} 未知选项 {value!r}（可选 {'/'.join(choices)}）"
+        )
+    return s
+
+
+def _validate_steps(
+    label: str, meta: dict[str, Any], value: Any
+) -> list[dict[str, Any]]:
+    if not isinstance(value, (list, tuple)):
+        raise _type_error(label, meta, value)
+    if not value:
+        raise PresetParamError(
+            f"{label} 不能为空：至少 1 个步骤（[{{preset, params?}}, ...]）"
+        )
+    sub_names = "/".join(name for name in PRESETS if name != "chain")
+    out: list[dict[str, Any]] = []
+    for idx, step in enumerate(value):
+        slabel = f"{label}[{idx}]"
+        if not isinstance(step, dict):
+            raise PresetParamError(
+                f"{slabel} 必须是对象（{{\"preset\": 预设名, \"params\": {{...}}}}），"
+                f"当前 {type(step).__name__} {step!r}"
+            )
+        raw_preset = step.get("preset")
+        if raw_preset is None:
+            unknown = sorted(str(k) for k in step if k not in ("preset", "params"))
+            if unknown:
+                raise PresetParamError(
+                    f"{slabel} 缺少 preset 且含未知键 {', '.join(unknown)}"
+                    "（可用：preset, params）"
+                )
+            raise PresetParamError(
+                f"{slabel} 缺少必填键 preset（子预设名，可选 {sub_names}）"
+            )
+        if not isinstance(raw_preset, str) or not raw_preset.strip():
+            raise PresetParamError(
+                f"{slabel}.preset 必须是非空字符串（可选 {sub_names}）"
+            )
+        key = raw_preset.strip().lower().replace("-", "_")
+        if key == "chain":
+            raise PresetParamError(
+                f"{slabel} 禁止嵌套 chain：步骤 preset 不能再是 chain"
+                f"（请展开子步骤，可选 {sub_names}）"
+            )
+        unknown = sorted(str(k) for k in step if k not in ("preset", "params"))
+        if unknown:
+            raise PresetParamError(
+                f"{slabel} 未知键 {', '.join(unknown)}（可用：preset, params）"
+            )
+        if key not in PRESETS:
+            raise PresetParamError(
+                f"{slabel} 未知预设 {raw_preset!r}（可选 {sub_names}）"
+            )
+        raw_params = step.get("params", {})
+        if not isinstance(raw_params, dict):
+            raise PresetParamError(
+                f"{slabel}.params 必须是对象（dict），"
+                f"当前 {type(raw_params).__name__} {raw_params!r}"
+            )
+        try:
+            sub_params = validate_preset(key, raw_params)
+        except PresetParamError as exc:
+            raise PresetParamError(f"{slabel}（{key}）：{exc}") from exc
+        out.append({"preset": key, "params": sub_params})
+    return out
+
+
+_VALIDATORS = {
+    "number": _validate_number,
+    "int": _validate_int,
+    "bool": _validate_bool,
+    "list2": _validate_list2,
+    "color": _validate_color,
+    "enum": _validate_enum,
+    "str-enum": _validate_enum,
+    "steps": _validate_steps,
+}
+
+
+def validate_preset(name: str, params: Any = None) -> dict[str, Any]:
+    """校验预设参数并返回规范化副本（补齐默认值；数值转 float、枚举转小写）。
+
+    params 可省略/为 None；其中的控制键 module/callable/preset 会被忽略。
+    未知参数、类型错误、越界、非法颜色/枚举抛 PresetParamError（ValueError 子类）。
+    """
+    key = str(name).strip().lower().replace("-", "_")
+    if key not in PRESETS:
+        raise PresetParamError(
+            f"未知特效预设 {name!r}（可选 {'/'.join(PRESETS)}）"
+        )
+    schema = _PRESET_PARAMS[key]
+    if params is None:
+        given: dict[str, Any] = {}
+    elif isinstance(params, dict):
+        given = params
+    else:
+        raise PresetParamError(
+            f"预设 {key} 的 params 必须是对象（dict），"
+            f"当前 {type(params).__name__} {params!r}"
+        )
+    unknown = sorted(
+        str(k) for k in given if k not in schema and k not in _CONTROL_KEYS
+    )
+    if unknown:
+        raise PresetParamError(
+            f"预设 {key}：未知参数 {', '.join(unknown)}"
+            f"（可用：{', '.join(schema)}）"
+        )
+    normalized: dict[str, Any] = {}
+    for pname, meta in schema.items():
+        label = f"预设 {key} 参数 {pname}"
+        if pname in given:
+            value = given[pname]
+            if value is None:
+                if meta.get("nullable"):
+                    normalized[pname] = None
+                    continue
+                raise _type_error(label, meta, value)
+        else:
+            if meta.get("required"):
+                if meta.get("type") == "steps":
+                    raise PresetParamError(
+                        f"{label} 必填且不能为空（至少 1 个步骤："
+                        "[{preset, params?}, ...]）"
+                    )
+                raise PresetParamError(f"{label} 必填")
+            value = meta["default"]
+            if value is None:
+                normalized[pname] = None
+                continue
+        normalized[pname] = _VALIDATORS[meta["type"]](label, meta, value)
+    return normalized
 
 
 def _params(ctx: dict[str, Any] | None) -> dict[str, Any]:
@@ -577,6 +923,23 @@ def soft_glow(
     return fxkit.to_uint8(fxkit.blend_screen(f, glow, 1.0))
 
 
+def chain(
+    frame: np.ndarray, t: float, u: float, ctx: dict[str, Any]
+) -> np.ndarray:
+    """组合链：同一时间窗口内按 steps 顺序套用预设，前一步输出作为后一步输入。"""
+    p = _params(ctx)
+    if not p.get("steps"):
+        return frame
+    normalized = validate_preset("chain", p)
+    base_ctx = ctx if isinstance(ctx, dict) else {}
+    out = frame
+    for step in normalized["steps"]:
+        step_ctx = dict(base_ctx)
+        step_ctx["params"] = step["params"]
+        out = PRESETS[step["preset"]]["fn"](out, t, u, step_ctx)
+    return out
+
+
 PRESETS: dict[str, dict[str, Any]] = {
     "ripple": {
         "summary": "径向水波纹折射：平滑包络内径向行波位移 + RGB 色散 + 波峰高光。",
@@ -623,6 +986,11 @@ PRESETS: dict[str, dict[str, Any]] = {
         "params": _PRESET_PARAMS["soft_glow"],
         "fn": soft_glow,
     },
+    "chain": {
+        "summary": "组合链：同一时间窗口内按 steps 顺序依次执行多个预设（禁止嵌套 chain）。",
+        "params": _PRESET_PARAMS["chain"],
+        "fn": chain,
+    },
 }
 
 
@@ -636,6 +1004,8 @@ def get_preset(name: str) -> dict[str, Any]:
 
 __all__ = [
     "PRESETS",
+    "PresetParamError",
+    "chain",
     "flash",
     "get_preset",
     "glitch",
@@ -644,6 +1014,7 @@ __all__ = [
     "ripple",
     "shake",
     "soft_glow",
+    "validate_preset",
     "vignette",
     "zoom_pulse",
 ]
