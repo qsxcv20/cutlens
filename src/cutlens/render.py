@@ -2822,7 +2822,7 @@ def _normalize_film_audio(
     成片管线里 audio_path 是拼接后的无损 WAV，输出仍为 PCM（不引入额外 AAC 代）。
     返回实际调整的接缝数。
     """
-    from cutlens.flowcheck import _rms_at
+    from cutlens.flowcheck import rms_at
 
     seg_spans: list[tuple[float, float, bool]] = []
     acc = 0.0
@@ -2847,8 +2847,8 @@ def _normalize_film_audio(
             # 重叠窗已由转场合成 + 音频交叉淡化处理，跳过跨重叠的响度包络
             continue
         l0 = max(0.0, boundary - 0.3)
-        left = _rms_at(audio_path, l0, 0.25)
-        right = _rms_at(audio_path, next_start + 0.05, 0.25)
+        left = rms_at(audio_path, l0, 0.25)
+        right = rms_at(audio_path, next_start + 0.05, 0.25)
         if left <= 1e-5 or right <= 1e-5:
             continue
         ldb = 20 * math.log10(left)
@@ -5443,6 +5443,8 @@ def _summarize_flow_report(flow_report: dict[str, Any]) -> dict[str, Any]:
         "ok": score >= FLOW_OK_MIN_SCORE and errors == 0,
         "score": score,
         "verdict": flow_report.get("verdict"),
+        "recipe": flow_report.get("recipe"),
+        "style": flow_report.get("style"),
         "counts": {
             "findings": len(findings),
             "warn": len(findings) - errors,
@@ -5466,6 +5468,8 @@ def build_verify_payload(
     *,
     qc_error: str | None = None,
     flow_error: str | None = None,
+    flow_recipe: str | None = None,
+    flow_style: str | None = None,
 ) -> dict[str, Any]:
     if qc_payload is None:
         qc: dict[str, Any] = {
@@ -5499,6 +5503,8 @@ def build_verify_payload(
             "ok": False,
             "score": 0,
             "verdict": _clip_short(flow_error or "flow-check 未执行"),
+            "recipe": flow_recipe,
+            "style": flow_style,
             "counts": {
                 "findings": 0,
                 "warn": 0,
@@ -5515,6 +5521,10 @@ def build_verify_payload(
         }
     else:
         flow = _summarize_flow_report(flow_report)
+        if flow.get("recipe") is None and flow_recipe is not None:
+            flow["recipe"] = flow_recipe
+        if flow.get("style") is None and flow_style is not None:
+            flow["style"] = flow_style
     return {
         "qc": qc,
         "flow_check": flow,
@@ -5522,16 +5532,56 @@ def build_verify_payload(
     }
 
 
+VERIFY_FLOW_RECIPES = {
+    "standard": "high-energy",
+    "long_take": "long-take",
+    "full_clip": "high-energy",
+}
+
+
+def resolve_verify_flow(
+    plan: dict[str, Any] | None, recipe_name: str | None = None
+) -> tuple[str, str, bool]:
+    """解析 --verify 的 (lint style, flow 配方, 是否抑制 A2 长度警告)。
+
+    未显式给 recipe_name 时按 plan 顶层 style 映射：standard→high-energy、
+    long_take/story→long-take、full_clip→high-energy 且不报 A2 节奏长度；
+    显式 recipe_name 优先（full_clip 的 A2 抑制只在按 style 自动映射时生效）。
+    """
+    from cutlens.lint import normalize_lint_style
+    from cutlens.recipes import get_recipe
+
+    raw_style = plan.get("style") if isinstance(plan, dict) else None
+    try:
+        style = normalize_lint_style(raw_style)
+    except ValueError:
+        style = "standard"
+    if recipe_name not in (None, ""):
+        name = str(recipe_name)
+        try:
+            get_recipe(name)
+        except KeyError as e:
+            message = str(e.args[0]) if e.args else f"未知配方：{name}"
+            raise ValueError(message) from None
+        return style, name, False
+    name = VERIFY_FLOW_RECIPES.get(style, "high-energy")
+    return style, name, style == "full_clip"
+
+
 def run_verify(
     out_path: Path,
     *,
     ws: Workspace | None = None,
     plan: dict[str, Any] | None = None,
-    recipe_name: str = "high-energy",
+    recipe_name: str | None = None,
     audio_check: bool = True,
     audio_lag_ms: float | None = None,
 ) -> dict[str, Any]:
-    """成片验收：qc(--expected-edl cuts.json，含 audio_check) + flow-check。"""
+    """成片验收：qc(--expected-edl cuts.json，含 audio_check) + flow-check。
+
+    recipe_name 省略时 flow-check 配方按 plan 顶层 style 映射（见
+    resolve_verify_flow）；显式 recipe_name 覆盖映射。
+    """
     cuts_path = Path(str(out_path) + ".cuts.json")
     cuts_plan = plan
     qc_payload: dict[str, Any] | None = None
@@ -5577,9 +5627,14 @@ def run_verify(
         qc_error = str(e)
     flow_report: dict[str, Any] | None = None
     flow_error: str | None = None
+    flow_recipe: str | None = None
+    flow_style: str | None = None
     try:
         from cutlens.flowcheck import flow_check
 
+        flow_style, flow_recipe, suppress_a2_length = resolve_verify_flow(
+            cuts_plan if isinstance(cuts_plan, dict) else None, recipe_name
+        )
         video_id: str | None = None
         if ws is not None and isinstance(cuts_plan, dict) and cuts_plan.get("video"):
             try:
@@ -5589,14 +5644,21 @@ def run_verify(
         flow_report = flow_check(
             out_path,
             plan=cuts_plan if isinstance(cuts_plan, dict) else None,
-            recipe_name=recipe_name,
+            recipe_name=flow_recipe,
             ws=ws if video_id is not None else None,
             video_id=video_id,
+            style=flow_style,
+            suppress_a2_length=suppress_a2_length,
         )
     except Exception as e:  # noqa: BLE001
         flow_error = str(e)
     return build_verify_payload(
-        qc_payload, flow_report, qc_error=qc_error, flow_error=flow_error
+        qc_payload,
+        flow_report,
+        qc_error=qc_error,
+        flow_error=flow_error,
+        flow_recipe=flow_recipe,
+        flow_style=flow_style,
     )
 
 

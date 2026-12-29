@@ -9,7 +9,10 @@
   EDL 含 parts 时自动识别非硬切 part 时间窗，窗口内/边界的尖峰不参与期望剪点核对，
   --only-hard-cuts 时 cuts.spikes/detected 也只保留真实硬切并排除黑场边界；
   render cuts.json 的 internal_cuts（保留段内的源片快切点）按内部剪点核对：
-  命中计入 cuts.internal_matched 且绝不算 UNEXPECTED_CUT，未命中计入 cuts.internal_ignored 且不算错）
+  命中计入 cuts.internal_matched 且绝不算 UNEXPECTED_CUT，未命中计入 cuts.internal_ignored 且不算错；
+  EDL parts 含源映射且可解析源视频时，未匹配尖峰若按 parts 映射到源时间后源视频在该处
+  确有可比帧跳变，则记为 cuts.check.source_internal（从 extra 移除、不判错）；缺 parts/
+  工作区/源视频时保持旧行为，剩余 UNEXPECTED_CUT 附排查 hint）
 - 新窗口兼容：plan.fade_in 片头淡入窗锚定在 black_head/片头黑 part 之后
   （窗内尖峰不报硬切）；plan.black_head / 片头 black part 内只按片头黑场处理，不报中段黑场
 - 音频核对（--expected-edl 为含 parts 的 render cuts.json 时默认启用；--no-audio-check 关闭，
@@ -68,6 +71,11 @@ DEFAULT_BLACK_AUDIO_DBFS = -50.0
 AUDIO_BLACK_MIN_AUDIBLE_FRACTION = 0.75
 AUDIO_BLACK_FRAME_SEC = 0.05
 BLACK_AUDIO_SHRINK_SEC = 0.08
+SOURCE_JUMP_MIN_DIFF = 0.04
+SOURCE_JUMP_MIN_RATIO = 0.5
+SOURCE_JUMP_MIN_SEARCH_SEC = 0.10
+SOURCE_JUMP_FILM_FRAMES = 2.0
+SOURCE_JUMP_SOURCE_FRAMES = 1.0
 _AUDIO_FORBIDDEN_WINDOW_TYPES = {
     "fade_in",
     "fade_out",
@@ -467,6 +475,216 @@ def _workspace_video_path(
             if cand.is_file():
                 return cand
     return None
+
+
+def _source_probe_meta(
+    workspace: Path | None, video_id: str
+) -> tuple[Path, float] | None:
+    """只读解析源视频路径与帧率；不可用返回 None（调用方回退旧行为）。"""
+    path = _workspace_video_path(workspace, video_id)
+    if path is None:
+        return None
+    fps = 25.0
+    try:
+        info = probe_video(path)
+        if info.fps and info.fps > 0:
+            fps = float(info.fps)
+    except (FFmpegNotFoundError, VideoProbeError, OSError):
+        pass
+    return path, fps
+
+
+def _decode_gray_window(
+    video: Path, start: float, duration: float
+) -> np.ndarray | None:
+    """抽取 [start, start+duration) 的低分辨率灰度帧序列（与全片 QC 同尺度）。"""
+    try:
+        ffmpeg, _ = require_ffmpeg()
+    except FFmpegNotFoundError:
+        return None
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{max(0.0, start):.3f}",
+            "-i",
+            str(video),
+            "-t",
+            f"{max(0.02, duration):.3f}",
+            "-an",
+            "-vf",
+            f"scale={SCAN_W}:{SCAN_H}:flags=area,format=gray",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    frame_bytes = SCAN_W * SCAN_H
+    if proc.returncode != 0 or len(proc.stdout) < 2 * frame_bytes:
+        return None
+    n = len(proc.stdout) // frame_bytes
+    raw = np.frombuffer(proc.stdout[: n * frame_bytes], dtype=np.uint8)
+    return raw.reshape(n, SCAN_H, SCAN_W)
+
+
+def _source_jump_near(
+    source: Path,
+    source_t: float,
+    *,
+    source_fps: float,
+    search_radius: float,
+) -> float | None:
+    """源视频在 source_t 附近的最大相邻帧差（±search_radius 内）；探测失败返回 None。"""
+    if source_fps <= 0:
+        source_fps = 25.0
+    slack = 2.0 / source_fps
+    start = max(0.0, source_t - search_radius - slack)
+    end = source_t + search_radius + slack
+    frames = _decode_gray_window(source, start, end - start)
+    if frames is None or len(frames) < 2:
+        return None
+    first_idx = math.ceil(start * source_fps - 1e-6) if start > 0 else 0
+    f = frames.astype(np.int16)
+    diffs = np.abs(f[1:] - f[:-1]).mean(axis=(1, 2)) / 255.0
+    best: float | None = None
+    for k, d in enumerate(diffs):
+        jump_t = (first_idx + k + 1) / source_fps
+        if abs(jump_t - source_t) > search_radius + 1.0 / source_fps:
+            continue
+        if best is None or float(d) > best:
+            best = float(d)
+    return best
+
+
+def _map_output_times_to_source(
+    t: float, parts: list[Any], fps: float
+) -> list[dict[str, Any]]:
+    """按 EDL parts 把成片时间 t 映射到候选源时间（仅 part 内部，不含 part 边界）。"""
+    out: list[dict[str, Any]] = []
+    cursor = 0.0
+    for idx, part in enumerate(parts):
+        if not isinstance(part, dict):
+            continue
+        start = _finite_float(part.get("start"))
+        end = _finite_float(part.get("end"))
+        if start is None or end is None or end <= start:
+            start = cursor
+            end = cursor + _part_duration(part, fps)
+        cursor = max(cursor, end)
+        if end <= start:
+            continue
+        if not (start + 1e-3 <= t <= end - 1e-3):
+            continue
+        offset = t - start
+        ptype = _part_type(part)
+        if ptype in ("seg", "segment"):
+            prefixes: tuple[str, ...] = ("",)
+        elif ptype in ("overlap", "transition"):
+            prefixes = ("a_", "b_")
+        else:
+            continue
+        part_index = part.get("index")
+        if part_index is None:
+            part_index = idx
+        for prefix in prefixes:
+            fields = _part_source_fields(part, prefix)
+            if fields is None:
+                continue
+            src_in = float(fields["src_in"])
+            src_out = float(fields["src_out"])
+            src_t = src_in + offset
+            if src_t < src_in - 0.05 or src_t > src_out + 0.05:
+                continue
+            out.append(
+                {
+                    "part": part_index,
+                    "video_id": str(fields["video_id"]),
+                    "source_t": src_t,
+                }
+            )
+    return out
+
+
+def _classify_source_internal_spikes(
+    extra_times: list[float],
+    spikes: list[dict[str, float]],
+    parts: list[Any] | None,
+    workspace: Path | None,
+    film_fps: float,
+) -> tuple[list[float], list[dict[str, Any]]]:
+    """把能在源视频对应时间找到可比帧跳变的未匹配尖峰归为 source_internal。
+
+    返回 (剩余 extra 时间, source_internal 明细)。缺 parts/源映射/源视频/探测失败时
+    原样保留在 extra（回退旧行为）。
+    """
+    if not extra_times or not parts:
+        return list(extra_times), []
+    if film_fps <= 0:
+        film_fps = 25.0
+    diffs_by_t: dict[float, float] = {}
+    for spike in spikes:
+        t_val = _finite_float(spike.get("t"))
+        d_val = _finite_float(spike.get("diff"))
+        if t_val is not None and d_val is not None:
+            diffs_by_t[round(t_val, 3)] = d_val
+    source_meta: dict[str, tuple[Path, float] | None] = {}
+    remaining: list[float] = []
+    internal: list[dict[str, Any]] = []
+    for raw_t in extra_times:
+        t = round(float(raw_t), 3)
+        film_diff = diffs_by_t.get(t)
+        entry: dict[str, Any] | None = None
+        if film_diff is not None:
+            for mapping in _map_output_times_to_source(t, parts, film_fps):
+                video_id = mapping["video_id"]
+                if video_id not in source_meta:
+                    source_meta[video_id] = _source_probe_meta(workspace, video_id)
+                meta = source_meta[video_id]
+                if meta is None:
+                    continue
+                source_path, source_fps = meta
+                source_t = float(mapping["source_t"])
+                radius = max(
+                    SOURCE_JUMP_MIN_SEARCH_SEC,
+                    SOURCE_JUMP_FILM_FRAMES / film_fps
+                    + SOURCE_JUMP_SOURCE_FRAMES / source_fps,
+                )
+                jump = _source_jump_near(
+                    source_path,
+                    source_t,
+                    source_fps=source_fps,
+                    search_radius=radius,
+                )
+                if jump is None:
+                    continue
+                if jump + 1e-9 < SOURCE_JUMP_MIN_DIFF:
+                    continue
+                if jump + 1e-9 < SOURCE_JUMP_MIN_RATIO * film_diff:
+                    continue
+                entry = {
+                    "t": t,
+                    "diff": round(film_diff, 3),
+                    "part": mapping["part"],
+                    "video_id": video_id,
+                    "source_t": round(source_t, 3),
+                    "source_diff": round(jump, 3),
+                }
+                break
+        if entry is None:
+            remaining.append(raw_t)
+        else:
+            internal.append(entry)
+    internal.sort(key=lambda item: item["t"])
+    return remaining, internal
 
 
 def _load_audio_mono(path: Path, sr: int = AUDIO_CHECK_SR) -> np.ndarray | None:
@@ -1282,13 +1500,17 @@ def analyze_qc(
     errors = 0
     warnings = 0
 
-    def add_issue(severity: str, code: str, message: str, **data: Any) -> None:
+    def add_issue(
+        severity: str, code: str, message: str, *, hint: str = "", **data: Any
+    ) -> None:
         nonlocal errors, warnings
         if severity == "error":
             errors += 1
         else:
             warnings += 1
         item: dict[str, Any] = {"severity": severity, "code": code, "message": message}
+        if hint:
+            item["hint"] = hint
         if data:
             item["data"] = data
         issues.append(item)
@@ -1351,6 +1573,17 @@ def analyze_qc(
                 for t in cuts_check["missing"]
                 if range_start - 1e-6 <= float(t) <= range_end + 1e-6
             ]
+        source_internal: list[dict[str, Any]] = []
+        if cuts_check["extra"] and audio_parts:
+            remaining_extra, source_internal = _classify_source_internal_spikes(
+                cuts_check["extra"],
+                valid_spikes,
+                audio_parts,
+                workspace,
+                fps,
+            )
+            cuts_check["extra"] = remaining_extra
+        cuts_check["source_internal"] = source_internal
         cuts_check["expected"] = len(expected_in_range)
         cuts_check["detected"] = len(valid_spikes)
         cuts_check["ignored"] = len(ignored)
@@ -1362,10 +1595,20 @@ def analyze_qc(
                 times=cuts_check["missing"],
             )
         if cuts_check["extra"]:
+            extra_suffix = (
+                f"（已排除 {len(source_internal)} 个源片内部尖峰，见 cuts.check.source_internal）"
+                if source_internal
+                else ""
+            )
             add_issue(
                 "error",
                 "UNEXPECTED_CUT",
-                f"出现期望之外的硬切尖峰：{cuts_check['extra']}",
+                f"出现期望之外的硬切尖峰：{cuts_check['extra']}{extra_suffix}",
+                hint=(
+                    "若该处是源片内部快切/动作尖峰：确认已用 -w 指定工作区、EDL parts 带"
+                    "video_id/src_in/src_out 源映射，QC 会把源视频确有可比帧跳变的尖峰归入 "
+                    "cuts.check.source_internal；否则检查成片该处是否误切、拼接错位或丢帧"
+                ),
                 times=cuts_check["extra"],
             )
     internal_matched = len(cuts_check["internal_matched"]) if cuts_check else 0
@@ -1637,6 +1880,14 @@ def format_qc_text(payload: dict[str, Any]) -> str:
             f" · 内部剪点 命中 {cuts_info.get('internal_matched', 0)}"
             f"/忽略 {cuts_info.get('internal_ignored', 0)}"
         )
+    cuts_check = cuts_info.get("check")
+    source_internal_count = (
+        len(cuts_check.get("source_internal") or [])
+        if isinstance(cuts_check, dict)
+        else 0
+    )
+    if source_internal_count > 0:
+        internal_txt += f" · 源片内部尖峰 {source_internal_count}"
     lines = [
         (
             f"{label}：{Path(v['path']).name} · {v['duration']:.3f}s / {v['frames_scanned']}f @ {v['fps']}fps"
@@ -1649,9 +1900,12 @@ def format_qc_text(payload: dict[str, Any]) -> str:
     if isinstance(audio_check, dict) and audio_check.get("enabled"):
         lines.append("  " + _format_audio_check_summary(audio_check))
     for issue in issues:
-        lines.append(
+        issue_line = (
             f"  [{issue.get('severity')}] {issue.get('code')} {issue.get('message')}"
         )
+        lines.append(issue_line)
+        if issue.get("hint"):
+            lines.append(f"    hint: {issue['hint']}")
     sheet = payload.get("sheet")
     if sheet:
         lines.append(f"  异常联系表：{sheet['path']}（{sheet['cells']} 格）")

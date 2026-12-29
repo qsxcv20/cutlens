@@ -130,6 +130,7 @@ def test_qc_clean_json_text_and_expected_edl(qc_media, tmp_path):
     assert d2["ok"] is True and d2["verdict"] == "pass", d2["issues"]
     check = d2["cuts"]["check"]
     assert check["missing"] == [] and check["extra"] == []
+    assert check["source_internal"] == []
     assert len(check["matched"]) == 1
     assert abs(check["matched"][0]["delta_ms"]) <= 5.0
 

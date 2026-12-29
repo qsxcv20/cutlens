@@ -363,6 +363,8 @@ def build_json_receipt(
     scalar_items: list[tuple[str, Any]] = []
     omitted_keys: list[str] = []
     all_keys: list[str] = []
+    item_keys: list[str] = []
+    item_keys_more = 0
     if is_obj:
         if "schema_version" in payload:
             schema_version = payload["schema_version"]
@@ -376,6 +378,12 @@ def build_json_receipt(
                 scalar_items.append((str(key), value))
             else:
                 omitted_keys.append(str(key))
+    else:
+        from cutlens.agentout import collect_item_keys
+
+        raw_keys = collect_item_keys(payload, max_items=200)
+        item_keys = raw_keys[:40]
+        item_keys_more = len(raw_keys) - len(item_keys)
 
     def base_budget() -> dict[str, Any]:
         info: dict[str, Any] = {
@@ -389,16 +397,60 @@ def build_json_receipt(
         return info
 
     if full_output is not None:
-        full_hint = (
-            f"输出 {actual} 字符超过预算 {limit}；完整内容已保存到 {full_output}。"
-            f'下一步：cutlens result show "{full_output}"（默认结构摘要），'
-            "可加 --fields k1,k2 或 --path a.b 或 --limit N --offset M；"
-            f"读取结果继续受 {limit} 字符预算约束"
-        )
-        short_hint = (
-            f'下一步：cutlens result show "{full_output}" --fields/--path/--limit'
-        )
-        tiny_hint = f'cutlens result show "{full_output}"'
+        if is_obj:
+            example_keys = [str(key) for key, _ in scalar_items][:2]
+            if not example_keys:
+                example_keys = [
+                    key
+                    for key in all_keys
+                    if key
+                    not in {
+                        "schema_version",
+                        "ok",
+                        "output_budget",
+                        "hint",
+                        "full_output",
+                    }
+                ][:2]
+            if example_keys:
+                concrete = (
+                    f'cutlens result show "{full_output}" '
+                    f'--fields {",".join(example_keys)} --json'
+                )
+            else:
+                concrete = f'cutlens result show "{full_output}" --json'
+            full_hint = (
+                f"输出 {actual} 字符超过预算 {limit}；完整内容已保存到 {full_output}。"
+                f'下一步：cutlens result show "{full_output}"（默认结构摘要），'
+                "可加 --fields k1,k2 或 --path a.b 或 --limit N --offset M；"
+                f"示例：{concrete}；读取结果继续受 {limit} 字符预算约束"
+            )
+            short_hint = f"下一步：{concrete}"
+            tiny_hint = f'cutlens result show "{full_output}"'
+        else:
+            if item_keys:
+                example = (
+                    f'cutlens result show "{full_output}" '
+                    f'--fields {",".join(item_keys[:2])} --limit 2 --json'
+                )
+                keys_preview = ", ".join(item_keys[:8])
+                if len(item_keys) > 8 or item_keys_more:
+                    keys_preview += "…"
+                keys_note = f"（数组 {len(payload)} 项，元素键：{keys_preview}）"
+            else:
+                example = (
+                    f'cutlens result show "{full_output}" '
+                    "--limit 2 --offset 0 --json"
+                )
+                keys_note = f"（数组 {len(payload)} 项）"
+            full_hint = (
+                f"输出 {actual} 字符超过预算 {limit}；完整内容已保存到 {full_output}"
+                f"{keys_note}。下一步：{example}；"
+                "或 --path 0.<字段> 取单条、--offset M 翻页；"
+                f"读取结果继续受 {limit} 字符预算约束"
+            )
+            short_hint = f"下一步：{example}"
+            tiny_hint = f'cutlens result show "{full_output}" --limit 2 --json'
     else:
         full_hint = (
             f"输出 {actual} 字符超过预算 {limit}，但落盘失败（{spill_error}）；"
@@ -415,6 +467,7 @@ def build_json_receipt(
         hint_text: str | None = None,
         include_keys: bool = True,
         include_omitted: bool = True,
+        include_item_keys: bool = True,
         max_keys: int = 60,
         include_omitted_count: bool = True,
     ) -> dict[str, Any]:
@@ -448,6 +501,12 @@ def build_json_receipt(
             if len(payload) > 200:
                 type_counts["sampled"] = 200
             budget_info["item_types"] = type_counts
+            if include_item_keys and item_keys:
+                shown_keys = item_keys[:max_keys]
+                budget_info["item_keys"] = shown_keys
+                more = item_keys_more + (len(item_keys) - len(shown_keys))
+                if more > 0:
+                    budget_info["item_keys_more"] = more
         if spill_error is not None:
             budget_info["spill_error"] = _truncate_text(spill_error, 160)
             budget_info["truncated"] = True
@@ -456,20 +515,33 @@ def build_json_receipt(
             receipt["hint"] = hint_text if hint_text is not None else full_hint
         return receipt
 
-    compact_budget = base_budget()
-    compact_budget["root_type"] = "object" if is_obj else "array"
-    if not is_obj:
-        compact_budget["length"] = len(payload)
+    def compact_budget(
+        *, with_item_keys: bool = False, max_keys: int = 25
+    ) -> dict[str, Any]:
+        info = base_budget()
+        info["root_type"] = "object" if is_obj else "array"
+        if not is_obj:
+            info["length"] = len(payload)
+            if with_item_keys and item_keys:
+                shown_keys = item_keys[:max_keys]
+                info["item_keys"] = shown_keys
+                more = item_keys_more + (len(item_keys) - len(shown_keys))
+                if more > 0:
+                    info["item_keys_more"] = more
+        return info
+
     placeholder_hint = (
         "下一步：cutlens result show <full_output> --fields/--path/--limit"
         if full_output is not None
         else "落盘失败，已降级为内联摘要"
     )
+
     def compact_receipt(
         hint_text: str,
         *,
         with_scalars: bool = True,
         with_top_full: bool = False,
+        with_item_keys: bool = False,
     ) -> dict[str, Any]:
         receipt: dict[str, Any] = {
             "schema_version": schema_version,
@@ -480,7 +552,7 @@ def build_json_receipt(
         if with_scalars:
             for key, value in scalar_items:
                 receipt[key] = value
-        receipt["output_budget"] = compact_budget
+        receipt["output_budget"] = compact_budget(with_item_keys=with_item_keys)
         receipt["hint"] = hint_text
         return receipt
 
@@ -493,21 +565,31 @@ def build_json_receipt(
             max_keys=12,
             hint_text=short_hint,
         ),
+        compact_receipt(tiny_hint, with_top_full=True, with_item_keys=True),
         compact_receipt(tiny_hint, with_top_full=True),
+        compact_receipt(tiny_hint, with_item_keys=True),
         compact_receipt(tiny_hint),
+        compact_receipt(
+            tiny_hint,
+            with_scalars=False,
+            with_top_full=True,
+            with_item_keys=True,
+        ),
         compact_receipt(tiny_hint, with_scalars=False, with_top_full=True),
+        compact_receipt(tiny_hint, with_scalars=False, with_item_keys=True),
         compact_receipt(tiny_hint, with_scalars=False),
         compact_receipt(placeholder_hint, with_scalars=False),
         build(
             include_scalars=False,
             include_keys=False,
             include_omitted=False,
+            include_item_keys=False,
             include_hint=False,
         ),
         {
             "schema_version": schema_version,
             "ok": ok,
-            "output_budget": compact_budget,
+            "output_budget": compact_budget(),
         },
     ]
     best = ""
@@ -968,12 +1050,21 @@ def result_show(
     tail: Any = None,
     lines: str | None = None,
     grep: str | None = None,
+    brief: bool = False,
+    max_chars: int | None = None,
 ) -> str:
     resolved, text, is_json, payload, size_bytes = _load_result_file(path)
     limit_i = _coerce_nonneg_int(limit, "--limit")
     offset_i = _coerce_nonneg_int(offset, "--offset")
     head_i = _coerce_nonneg_int(head, "--head")
     tail_i = _coerce_nonneg_int(tail, "--tail")
+
+    if brief and not is_json:
+        raise ResultError(
+            RESULT_ARGS,
+            "--brief 仅用于 JSON 落盘输出",
+            "文本输出请用 --head/--tail/--lines/--grep（默认摘要已是精简预览）",
+        )
 
     if is_json:
         if any(
@@ -990,7 +1081,7 @@ def result_show(
             or limit_i is not None
             or offset_i is not None
         )
-        if not has_selector:
+        if not has_selector and not brief:
             summary = summarize_json_value(payload)
             hint = (
                 f'默认只显示结构摘要；按需读取：cutlens result show "{resolved}" '
@@ -1025,6 +1116,32 @@ def result_show(
                 "示例：--path segments --limit 20 --offset 0",
             )
         selected = _apply_fields_to_value(selected, fields)
+        if brief:
+            from cutlens.agentout import build_json_brief, format_json_brief_text
+
+            selector = (json_path or "").strip().removeprefix("$.").removeprefix(
+                "$"
+            )
+            selector = selector or None
+            meta: dict[str, Any] = {
+                "path": str(resolved),
+                "format": "json",
+                "brief": True,
+                "size_bytes": size_bytes,
+                "chars": len(text),
+            }
+            brief_payload = build_json_brief(
+                selected,
+                meta=meta,
+                base_path=selector or "",
+                source_path=str(resolved),
+                selector_path=selector,
+                offset=offset_i,
+                max_chars=max_chars,
+            )
+            if as_json:
+                return _compact_json(brief_payload)
+            return format_json_brief_text(brief_payload)
         return _compact_json(selected)
 
     if fields is not None or json_path is not None:

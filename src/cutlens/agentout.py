@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 _PRESERVED_KEYS = ("schema_version", "ok")
@@ -338,3 +339,367 @@ def format_lint_brief_text(report: Any) -> str:
         f"lint ok={'true' if not errors else 'false'}"
         f" errors={len(errors)} warnings={len(warnings)} suppressed={len(suppressed)}"
     )
+
+
+# ── result show --brief：任意 JSON 选中值的紧凑摘要（受预算约束）──────────
+
+JSON_BRIEF_DEFAULT_CHARS = 6000
+_JSON_BRIEF_LEVELS: tuple[tuple[int, int, int, int], ...] = (
+    # (max_items, scalar_clip, max_keys, max_collections)
+    (10, 120, 40, 20),
+    (6, 100, 28, 12),
+    (4, 80, 20, 8),
+    (2, 64, 12, 6),
+    (1, 48, 8, 4),
+    (0, 32, 6, 2),
+    (0, 24, 4, 0),
+)
+
+
+def _json_chars(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def collect_item_keys(
+    items: Any, *, max_items: int = 200, max_keys: int | None = None
+) -> list[str]:
+    """对象数组的元素键并集：首项键序优先，采样前 max_items 项，可截断到 max_keys。"""
+    if not isinstance(items, (list, tuple)):
+        return []
+    keys: list[str] = []
+    seen: set[str] = set()
+    for item in list(items)[:max_items]:
+        if not isinstance(item, dict):
+            continue
+        for key in item:
+            name = str(key)
+            if name in seen:
+                continue
+            seen.add(name)
+            keys.append(name)
+            if max_keys is not None and len(keys) >= max_keys:
+                return keys
+    return keys
+
+
+def _brief_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def _brief_scalar(value: Any, clip: int) -> Any:
+    if isinstance(value, str):
+        return clip_text(value, clip)
+    return value
+
+
+def _brief_object(
+    value: dict[str, Any], *, base_path: str, cfg: tuple[int, int, int, int]
+) -> dict[str, Any]:
+    _, clip, max_keys, max_collections = cfg
+    scalars: dict[str, Any] = {}
+    collections: dict[str, Any] = {}
+    scalars_omitted = 0
+    collections_omitted = 0
+    for key, item in value.items():
+        name = str(key)
+        if isinstance(item, (dict, list)):
+            if len(collections) >= max_collections:
+                collections_omitted += 1
+                continue
+            path = f"{base_path}.{name}" if base_path else name
+            col: dict[str, Any] = {
+                "type": _brief_type(item),
+                "length": len(item),
+                "path": path,
+            }
+            if isinstance(item, list):
+                item_keys = collect_item_keys(item, max_keys=max_keys)
+                if item_keys:
+                    col["item_keys"] = item_keys
+            else:
+                keys = [str(k) for k in list(item)[:max_keys]]
+                if keys:
+                    col["keys"] = keys
+            collections[name] = col
+        else:
+            if len(scalars) >= max_keys:
+                scalars_omitted += 1
+                continue
+            scalars[name] = _brief_scalar(item, clip)
+    out: dict[str, Any] = {"root_type": "object", "key_count": len(value)}
+    if scalars:
+        out["scalars"] = scalars
+    if collections:
+        out["collections"] = collections
+    if scalars_omitted:
+        out["scalars_omitted"] = scalars_omitted
+    if collections_omitted:
+        out["collections_omitted"] = collections_omitted
+    return out
+
+
+def _brief_array(
+    value: list[Any], cfg: tuple[int, int, int, int]
+) -> dict[str, Any]:
+    max_items, clip, max_keys, _ = cfg
+    out: dict[str, Any] = {"root_type": "array", "length": len(value)}
+    objects = [item for item in value if isinstance(item, dict)]
+    if value and len(objects) == len(value):
+        all_keys = collect_item_keys(value, max_keys=None)
+        keys = all_keys[:max_keys]
+        out["item_keys"] = keys
+        if len(all_keys) > len(keys):
+            out["item_keys_truncated"] = True
+        nested: list[str] = []
+        for item in value[:200]:
+            for key, val in item.items():
+                name = str(key)
+                if isinstance(val, (dict, list)) and name not in nested:
+                    nested.append(name)
+        if nested:
+            out["item_nested_keys"] = nested[:max_keys]
+        shown_items = value[:max_items]
+        out["shown"] = len(shown_items)
+        items_out: list[dict[str, Any]] = []
+        for item in shown_items:
+            rec: dict[str, Any] = {}
+            for key, val in item.items():
+                if isinstance(val, (dict, list)):
+                    continue
+                if len(rec) >= max_keys:
+                    break
+                rec[str(key)] = _brief_scalar(val, clip)
+            items_out.append(rec)
+        out["items"] = items_out
+        if len(shown_items) < len(value):
+            out["truncated"] = True
+        return out
+    counts: dict[str, int] = {}
+    for item in value[:500]:
+        name = _brief_type(item)
+        counts[name] = counts.get(name, 0) + 1
+    if len(value) > 500:
+        counts["sampled"] = 500
+    out["item_types"] = counts
+    shown_items = value[:max_items]
+    out["shown"] = len(shown_items)
+    items_out = []
+    for item in shown_items:
+        if isinstance(item, (dict, list)):
+            items_out.append({"type": _brief_type(item), "length": len(item)})
+        else:
+            items_out.append(_brief_scalar(item, clip))
+    out["items"] = items_out
+    if len(shown_items) < len(value):
+        out["truncated"] = True
+    return out
+
+
+def _brief_value(
+    value: Any, *, base_path: str, cfg: tuple[int, int, int, int]
+) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return _brief_object(value, base_path=base_path, cfg=cfg)
+    if isinstance(value, list):
+        return _brief_array(value, cfg=cfg)
+    return {"root_type": _brief_type(value), "value": _brief_scalar(value, cfg[1])}
+
+
+def _brief_next_command(
+    body: dict[str, Any],
+    *,
+    source_path: str | None,
+    selector_path: str | None,
+    offset: int | None,
+) -> str | None:
+    if not source_path:
+        return None
+    cmd = f'cutlens result show "{source_path}"'
+    raw_selector = (selector_path or "").strip()
+    if raw_selector in ("", "$", "$."):
+        raw_selector = ""
+    selector_arg = f" --path {raw_selector}" if raw_selector else ""
+    root = body.get("root_type")
+    if root == "array":
+        keys = body.get("item_keys") or []
+        args = selector_arg
+        if keys:
+            args += f" --fields {','.join(keys[:2])}"
+        args += " --limit 2"
+        args += f" --offset {offset if isinstance(offset, int) and offset > 0 else 0}"
+        return f"{cmd}{args} --json"
+    if root == "object":
+        for col in (body.get("collections") or {}).values():
+            cpath = col.get("path")
+            if not cpath:
+                continue
+            if col.get("type") == "array":
+                keys = col.get("item_keys") or col.get("keys") or []
+                args = f" --path {cpath}"
+                if keys:
+                    args += f" --fields {','.join(keys[:2])}"
+                args += " --limit 2"
+                return f"{cmd}{args} --json"
+        scalars = body.get("scalars") or {}
+        if scalars:
+            keys = list(scalars)[:2]
+            return f"{cmd}{selector_arg} --fields {','.join(keys)} --json"
+        if selector_arg:
+            return f"{cmd}{selector_arg} --json"
+    if selector_arg:
+        return f"{cmd}{selector_arg} --json"
+    return None
+
+
+def build_json_brief(
+    value: Any,
+    *,
+    meta: dict[str, Any] | None = None,
+    base_path: str = "",
+    source_path: str | None = None,
+    selector_path: str | None = None,
+    offset: int | None = None,
+    max_chars: int | None = None,
+) -> dict[str, Any]:
+    """选中 JSON 值的紧凑摘要；按 max_chars（默认 6000）逐级收缩，保证 sub-budget。"""
+    target = (
+        max_chars
+        if isinstance(max_chars, int) and max_chars > 0
+        else JSON_BRIEF_DEFAULT_CHARS
+    )
+    target = max(200, target - 2)
+    base_meta = dict(meta or {})
+    last: dict[str, Any] = {}
+    for cfg in _JSON_BRIEF_LEVELS:
+        body = _brief_value(value, base_path=base_path, cfg=cfg)
+        payload: dict[str, Any] = {"schema_version": 1, "ok": True}
+        payload.update(base_meta)
+        payload.update(body)
+        hint = _brief_next_command(
+            payload,
+            source_path=source_path,
+            selector_path=selector_path,
+            offset=offset,
+        )
+        if hint:
+            payload["hint"] = hint
+        last = payload
+        if _json_chars(payload) + 1 <= target:
+            return payload
+    keep = (
+        "schema_version",
+        "ok",
+        "path",
+        "format",
+        "brief",
+        "size_bytes",
+        "chars",
+        "root_type",
+        "key_count",
+        "length",
+        "shown",
+        "item_keys",
+        "item_keys_truncated",
+        "item_nested_keys",
+        "hint",
+    )
+    slim = {k: last[k] for k in keep if k in last}
+    if _json_chars(slim) + 1 <= target:
+        return slim
+    for key in (
+        "item_nested_keys",
+        "hint",
+        "item_keys_truncated",
+        "item_keys",
+        "chars",
+        "size_bytes",
+    ):
+        slim.pop(key, None)
+        if slim and _json_chars(slim) + 1 <= target:
+            return slim
+    return slim or last
+
+
+def format_json_brief_text(payload: dict[str, Any]) -> str:
+    """result show --brief 的文本渲染（同 payload，供不加 --json 时阅读）。"""
+    lines = [f"文件：{payload.get('path', '')}"]
+    root = payload.get("root_type")
+    if root == "object":
+        lines.append(
+            f"格式：JSON brief（对象，{payload.get('key_count', 0)} 个键）"
+        )
+        scalars = payload.get("scalars") or {}
+        if scalars:
+            lines.append("标量字段：")
+            for key, value in scalars.items():
+                lines.append(f"  {key}: {json.dumps(value, ensure_ascii=False)}")
+        collections = payload.get("collections") or {}
+        if collections:
+            lines.append("集合（可用 --path 下钻）：")
+            for name, col in collections.items():
+                detail = (
+                    f"{col.get('type')} len={col.get('length')} "
+                    f"path={col.get('path')}"
+                )
+                keys = col.get("item_keys") or col.get("keys")
+                if keys:
+                    shown = ",".join(keys[:8])
+                    if len(keys) > 8:
+                        shown += "…"
+                    detail += f" keys={shown}"
+                lines.append(f"  {name}: {detail}")
+        if payload.get("scalars_omitted"):
+            lines.append(f"  …（另有 {payload['scalars_omitted']} 个标量字段未列）")
+        if payload.get("collections_omitted"):
+            lines.append(
+                f"  …（另有 {payload['collections_omitted']} 个集合未列）"
+            )
+    elif root == "array":
+        mode = "对象数组" if "item_keys" in payload else "数组"
+        lines.append(
+            f"格式：JSON brief（{mode}，{payload.get('length', 0)} 项，"
+            f"显示 {payload.get('shown', 0)} 项）"
+        )
+        if payload.get("item_keys") is not None:
+            lines.append(
+                "元素键（item_keys）：" + ", ".join(payload.get("item_keys") or [])
+            )
+        if payload.get("item_nested_keys"):
+            lines.append(
+                "嵌套键（item_nested_keys）："
+                + ", ".join(payload["item_nested_keys"])
+            )
+        items = payload.get("items") or []
+        if items:
+            lines.append("元素（标量字段已截断）：")
+            for item in items:
+                if isinstance(item, dict):
+                    pairs = "  ".join(
+                        f"{k}={json.dumps(v, ensure_ascii=False)}"
+                        for k, v in item.items()
+                    )
+                    lines.append(f"  - {pairs}")
+                else:
+                    lines.append(f"  - {json.dumps(item, ensure_ascii=False)}")
+        if payload.get("truncated"):
+            lines.append("  …（其余项用 --limit/--offset 或 --fields 精确读取）")
+    else:
+        lines.append(
+            f"格式：JSON brief（{root}）= "
+            f"{json.dumps(payload.get('value'), ensure_ascii=False)}"
+        )
+    if payload.get("hint"):
+        lines.append(f"提示：{payload['hint']}")
+    return "\n".join(lines)

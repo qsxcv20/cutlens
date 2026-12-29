@@ -46,7 +46,7 @@
 ### 这一轮为省 Token 做了什么（2026-12-28 优化）
 
 - **文档瘦身**：5 份技能文档 103,655 → 45,290 字符（UTF-8 字节 160KB → 53KB，−67%）；去掉批次变更史与重复段。
-- **`cutlens explain <topic>`**：12 个主题的紧凑参考（每条 ≤ 889 字符），替代读 46k 字符 commands.md / 翻源码（如 `explain mask_focus` 948 字节）。
+- **`cutlens explain <topic>`**：13 个主题的紧凑参考（每条 ≤ 1200 字符），替代读 46k 字符 commands.md / 翻源码（如 `explain mask_focus` 948 字节；含 `explain custom` 自定义段内特效接口）。
 - **`--brief` 精简输出档**：`render`/`qc`/`lint` 的文本与 `--json` 缩到核心键（render brief ≈350B、qc brief ≈200B，原 2.5–4.8KB）。
 - **`render --preflight --verify` 一键流程**：一次调用跑完 lint + repeats + dry-run 预检 → 渲染 → qc（含 `audio_check`）+ flow-check，替代 5–6 次工具往返；brief JSON 约 1.2KB。
 - **原生 `fade_in` / `black_head`**：消除“翻 44KB render.py 找淡入实现”一类源码挖掘（旧 taskB R3 单轮 7.05M → 新版 1.15M）。

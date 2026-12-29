@@ -19,6 +19,7 @@ REQUIRED_TOPICS = (
     "transitions",
     "mask_focus",
     "planar_replace",
+    "custom",
     "music",
     "qc",
     "subtitles",
@@ -142,6 +143,43 @@ def test_explain_key_topics_cover_real_parameters():
         "quads",
     ):
         assert key in planar_text
+
+    custom_text = explain.TOPICS["custom"]["text"]
+    for key in (
+        '"type":"custom"',
+        "module",
+        "callable",
+        "apply",
+        "start_t",
+        "end_t",
+        "params",
+        "plan_dir",
+        "mtime",
+        "fn(frame, t, u, ctx)",
+        "fn(out_frame, in_frame, u, ctx)",
+        "uint8",
+        "(H,W,3)",
+        "width",
+        "height",
+        "fps",
+        "frame_count",
+        "duration",
+        "frame_index",
+        "effect_frame_index",
+        "effect_frame_count",
+        "effect_index",
+        "effect_type",
+        "segment_index",
+        "after_segment",
+        "before_segment",
+        "EffectError",
+        "matte",
+        "--segment",
+        "--frames",
+        "--sheet",
+        "preview",
+    ):
+        assert key in custom_text, key
 
     music_text = explain.TOPICS["music"]["text"]
     for opt in (

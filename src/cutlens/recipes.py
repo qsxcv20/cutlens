@@ -85,6 +85,26 @@ BUILTIN_RECIPES: dict[str, Recipe] = {
             "结尾用渐隐黑收情绪",
         ),
     ),
+    "long-take": Recipe(
+        name="long-take",
+        title="长镜叙事",
+        use_case="长镜头/纪实/过程完整保留，8–15s 长段不判拖沓",
+        shot_sec=(3.0, 20.0),
+        hook_sec=20.0,
+        pace_sec=(8.0, 20.0),
+        transitions={
+            "场景切换": "叠化",
+            "章节收束": "渐隐黑",
+        },
+        default_transition="hard_cut",
+        fade_out_sec=2.0,
+        beat_sync=False,
+        tips=(
+            "长镜头保留完整过程，8–15s 是常态，只剪断裂处",
+            "对白/动作按自然边界剪，不追节拍",
+            "转场用叠化或渐隐黑，少用硬切碎段",
+        ),
+    ),
     "vlog-quick": Recipe(
         name="vlog-quick",
         title="Vlog 快剪",

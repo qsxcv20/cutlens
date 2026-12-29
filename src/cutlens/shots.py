@@ -716,6 +716,288 @@ def format_shot_table_summary(table: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ── --brief 紧凑版：4 视频也压在默认输出预算内（1500 字符/视频左右）──────
+
+SHOTS_BRIEF_SHOT_FIELDS = [
+    "start_t",
+    "end_t",
+    "trend",
+    "motion_rms",
+    "note",
+    "dup_of_t",
+    "sheet_cells",
+]
+_SHOTS_BRIEF_LEVELS: tuple[tuple[int, int, int, int, int, bool], ...] = (
+    # (max_shots, max_cuts, max_chapters, note_clip, summary_clip, keep_meta)
+    (40, 30, 12, 16, 48, True),
+    (24, 20, 8, 16, 32, True),
+    (16, 12, 6, 12, 24, True),
+    (12, 8, 4, 0, 0, True),
+    (8, 4, 3, 0, 0, True),
+    (4, 2, 2, 0, 0, False),
+    (2, 0, 1, 0, 0, False),
+    (0, 0, 0, 0, 0, False),
+)
+
+
+def _brief_clip(text: Any, limit: int) -> str:
+    value = "" if text is None else " ".join(str(text).split())
+    if limit <= 0:
+        return ""
+    if len(value) <= limit:
+        return value
+    return value[: max(0, limit - 1)] + "…"
+
+
+def _brief_cells(cells: Any) -> str | None:
+    vals = [int(c) for c in cells] if isinstance(cells, (list, tuple)) else []
+    if not vals:
+        return None
+    if len(vals) > 1 and vals == list(range(vals[0], vals[-1] + 1)):
+        return f"{vals[0]}-{vals[-1]}"
+    return ",".join(str(v) for v in vals)
+
+
+def _brief_shot(shot: dict[str, Any], *, note_clip: int) -> list[Any]:
+    motion = shot.get("motion") or {}
+    trend = str(motion.get("trend") or "→")
+    rms_raw = motion.get("rms")
+    rms = round(float(rms_raw), 3) if isinstance(rms_raw, (int, float)) else None
+    note_txt = ""
+    if note_clip > 0:
+        note = _brief_clip(shot.get("note"), note_clip)
+        audio = _brief_clip(shot.get("audio"), note_clip)
+        if note:
+            note_txt = note + ("♪" if audio else "")
+        elif audio:
+            note_txt = "♪" + audio
+    dup = shot.get("dup_of_t")
+    return [
+        round(float(shot.get("start_t") or 0.0), 2),
+        round(float(shot.get("end_t") or 0.0), 2),
+        trend,
+        rms,
+        note_txt or None,
+        round(float(dup), 2) if isinstance(dup, (int, float)) else None,
+        _brief_cells(shot.get("sheet_cells")),
+    ]
+
+
+def build_shots_brief(table: dict[str, Any], *, level: int = 0) -> dict[str, Any]:
+    """单视频精简镜头表：video_id/时长/镜头数/每镜起止+动量/快切点/章拼图路径。"""
+    max_shots, max_cuts, max_chapters, note_clip, summary_clip, keep_meta = (
+        _SHOTS_BRIEF_LEVELS[min(max(0, level), len(_SHOTS_BRIEF_LEVELS) - 1)]
+    )
+    shots = list(table.get("shots") or [])
+    out: dict[str, Any] = {"video_id": table.get("video_id")}
+    if keep_meta and table.get("name"):
+        out["name"] = _brief_clip(table.get("name"), 60)
+    out["duration"] = round(float(table.get("duration") or 0.0), 2)
+    if keep_meta and table.get("frame_count") is not None:
+        out["frame_count"] = int(table["frame_count"])
+    out["shot_count"] = len(shots)
+    shown = shots[:max_shots]
+    out["shot_fields"] = list(SHOTS_BRIEF_SHOT_FIELDS)
+    out["shots"] = [_brief_shot(shot, note_clip=note_clip) for shot in shown]
+    if len(shown) < len(shots):
+        out["shots_omitted"] = len(shots) - len(shown)
+    cuts = list(table.get("scene_cuts_t") or [])
+    out["scene_cuts_count"] = len(cuts)
+    out["scene_cuts_t"] = [round(float(c), 2) for c in cuts[:max_cuts]]
+    if len(cuts) > max_cuts:
+        out["scene_cuts_omitted"] = len(cuts) - max_cuts
+    chapters = list(table.get("chapters") or [])
+    brief_chapters: list[dict[str, Any]] = []
+    for chapter in chapters[:max_chapters]:
+        entry: dict[str, Any] = {
+            "index": chapter.get("index"),
+            "start_t": round(float(chapter.get("start_t") or 0.0), 2),
+            "end_t": round(float(chapter.get("end_t") or 0.0), 2),
+            "shot_from": chapter.get("shot_from"),
+            "shot_to": chapter.get("shot_to"),
+        }
+        if chapter.get("sheet_path"):
+            entry["sheet_path"] = str(chapter["sheet_path"])
+            if chapter.get("sheet_cells") is not None:
+                entry["sheet_cells"] = int(chapter["sheet_cells"])
+        if summary_clip > 0 and chapter.get("summary"):
+            entry["summary"] = _brief_clip(chapter["summary"], summary_clip)
+        brief_chapters.append(entry)
+    out["chapters"] = brief_chapters
+    if len(chapters) > len(brief_chapters):
+        out["chapters_omitted"] = len(chapters) - len(brief_chapters)
+    stable = table.get("stable")
+    if isinstance(stable, dict):
+        out["hold_count"] = int(stable.get("hold_count") or 0)
+    return out
+
+
+def _shots_brief_target(max_chars: int | None) -> int:
+    target = max_chars if isinstance(max_chars, int) and max_chars > 0 else 6000
+    return max(200, target - 2)
+
+
+def _compact_json_len(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def build_shots_brief_payload(
+    table: dict[str, Any], *, max_chars: int | None = None
+) -> dict[str, Any]:
+    """单视频 --json --brief：逐级收缩直到符合预算（默认 6000 字符）。"""
+    target = _shots_brief_target(max_chars)
+    last: dict[str, Any] = {}
+    for level in range(len(_SHOTS_BRIEF_LEVELS)):
+        payload = {
+            "schema_version": 1,
+            "ok": True,
+            **build_shots_brief(table, level=level),
+        }
+        last = payload
+        if _compact_json_len(payload) + 1 <= target:
+            return payload
+    return last
+
+
+def build_shots_batch_brief_payload(
+    results: list[dict[str, Any]], *, max_chars: int | None = None
+) -> dict[str, Any]:
+    """批量 --json --brief：保留批量信封，results 每项换成精简镜头表。"""
+    target = _shots_brief_target(max_chars)
+    succeeded = sum(1 for item in results if item.get("ok"))
+    failed = len(results) - succeeded
+    last: dict[str, Any] = {}
+    for level in range(len(_SHOTS_BRIEF_LEVELS)):
+        items: list[dict[str, Any]] = []
+        for item in results:
+            if item.get("ok") and isinstance(item.get("table"), dict):
+                brief = build_shots_brief(item["table"], level=level)
+                video_id = brief.pop("video_id")
+                items.append({"video_id": video_id, "ok": True, **brief})
+            else:
+                entry: dict[str, Any] = {"video": item.get("video"), "ok": False}
+                if item.get("error") is not None:
+                    entry["error"] = item["error"]
+                items.append(entry)
+        payload: dict[str, Any] = {
+            "schema_version": 1,
+            "ok": failed == 0,
+            "count": len(results),
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": items,
+        }
+        last = payload
+        if _compact_json_len(payload) + 1 <= target:
+            return payload
+    return last
+
+
+def _shots_brief_text_lines(table: dict[str, Any], *, level: int = 0) -> list[str]:
+    brief = build_shots_brief(table, level=level)
+    video_id = brief.get("video_id")
+    title = brief.get("name") or video_id
+    lines = [f"# 简表 {title}（video_id={video_id}）"]
+    meta = (
+        f"时长 {brief['duration']:.2f}s · {brief['shot_count']} 镜 · "
+        f"快切 {brief['scene_cuts_count']} 个"
+    )
+    if "hold_count" in brief:
+        meta += f" · 稳定段 {brief['hold_count']}"
+    lines.append(meta)
+    for chapter in brief.get("chapters") or []:
+        row = (
+            f"章{chapter.get('index')} "
+            f"{float(chapter.get('start_t') or 0):.2f}~"
+            f"{float(chapter.get('end_t') or 0):.2f}s "
+            f"镜#{chapter.get('shot_from')}~#{chapter.get('shot_to')}"
+        )
+        if chapter.get("sheet_path"):
+            cells = (
+                f"({chapter.get('sheet_cells')}格)"
+                if chapter.get("sheet_cells")
+                else ""
+            )
+            row += f" 拼图{cells}: {chapter['sheet_path']}"
+        if chapter.get("summary"):
+            row += f" 摘要：{chapter['summary']}"
+        lines.append(row)
+    if brief.get("chapters_omitted"):
+        lines.append(f"（另有 {brief['chapters_omitted']} 章未列出）")
+    for index, shot in enumerate(brief.get("shots") or [], start=1):
+        start, end, trend, rms, note, dup, cells = shot
+        row = f"  #{index} {float(start):.2f}~{float(end):.2f}s {trend}"
+        if rms is not None:
+            row += f" rms={rms}"
+        if cells:
+            row += f" 格{cells}"
+        if note:
+            row += f" {note}"
+        if dup is not None:
+            row += f" ⚠与{float(dup):.2f}s重复"
+        lines.append(row)
+    if brief.get("shots_omitted"):
+        lines.append(
+            f"  …（其余 {brief['shots_omitted']} 镜未列出，用 --json --brief 或完整镜头表）"
+        )
+    if brief.get("scene_cuts_count"):
+        cuts = brief.get("scene_cuts_t") or []
+        cut_txt = "、".join(f"{float(t):.2f}s" for t in cuts) if cuts else "（略）"
+        if brief.get("scene_cuts_omitted"):
+            cut_txt += f"…共 {brief['scene_cuts_count']} 个"
+        lines.append(f"快切点：{cut_txt}")
+    return lines
+
+
+def format_shots_brief_text(table: dict[str, Any], *, level: int = 0) -> str:
+    return "\n".join(_shots_brief_text_lines(table, level=level))
+
+
+def format_shots_brief_text_fit(
+    table: dict[str, Any], *, max_chars: int | None = None
+) -> str:
+    target = _shots_brief_target(max_chars)
+    last = ""
+    for level in range(len(_SHOTS_BRIEF_LEVELS)):
+        last = format_shots_brief_text(table, level=level)
+        if len(last) + 1 <= target:
+            return last
+    return last
+
+
+def format_shots_batch_brief_text(
+    results: list[dict[str, Any]], *, level: int = 0
+) -> str:
+    blocks: list[str] = []
+    for item in results:
+        if item.get("ok") and isinstance(item.get("table"), dict):
+            block = "\n".join(_shots_brief_text_lines(item["table"], level=level))
+            blocks.append(f"===== {item.get('video_id')} =====\n{block}")
+        else:
+            error = item.get("error")
+            message = (
+                error.get("message")
+                if isinstance(error, dict)
+                else str(error or "未知错误")
+            )
+            blocks.append(
+                f"===== {item.get('video')}（失败）=====\n导出失败：{message}"
+            )
+    return "\n\n".join(blocks)
+
+
+def format_shots_batch_brief_text_fit(
+    results: list[dict[str, Any]], *, max_chars: int | None = None
+) -> str:
+    target = _shots_brief_target(max_chars)
+    last = ""
+    for level in range(len(_SHOTS_BRIEF_LEVELS)):
+        last = format_shots_batch_brief_text(results, level=level)
+        if len(last) + 1 <= target:
+            return last
+    return last
+
+
 def shot_table_json(table: dict[str, Any], *, pretty: bool = False) -> str:
     """机读输出：默认紧凑单行（省上下文）；pretty=True 才缩进。"""
     if pretty:

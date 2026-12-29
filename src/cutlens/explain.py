@@ -101,6 +101,31 @@ TOPICS: dict[str, dict[str, str]] = {
             "保留 RGBA 透明度。"
         ),
     },
+    "custom": {
+        "summary": "自定义段特效插件接口与预览",
+        "text": (
+            "自定义段特效插件（段 effects 或重叠转场均可）：\n"
+            '{"type":"custom","start_t":0,"end_t":1.5,"params":{"module":"myfx.py","callable":"apply","k":3}}\n'
+            "start_t 相对段源入点秒，end_t 可省（到段尾）；params.module 必填，"
+            "params.callable 选填默认 apply；module/callable 与其余键一并经 ctx[\"params\"] 传给回调"
+            "（顶层多余键并入 params，顶层 params 优先）。\n"
+            "module 解析：绝对路径或含 / 或 \\ 或 .py 后缀按文件，相对路径以计划目录 plan_dir 为基准；"
+            "点号名先试 plan_dir/<a/b>.py 或包 __init__.py，再按已安装模块 import；文件按 mtime 缓存。\n"
+            "段内回调 fn(frame, t, u, ctx) -> np.ndarray：frame 为画布尺寸 RGB uint8 (H,W,3)；"
+            "t=(effect_frame_index+0.5)/fps（效果内秒），u=(li+0.5)/effect_frame_count（0~1）。\n"
+            "ctx 键：width,height,fps,frame_count(段总帧),duration(效果秒),params,plan_dir,"
+            "frame_index(段局部帧号),effect_frame_index,effect_frame_count,effect_index(0 基),"
+            'effect_type="custom",segment_index(1 基),t,u。\n'
+            "返回同尺寸 uint8 RGB numpy 数组（非 ndarray 会 np.asarray 转换）；dtype/尺寸不符或异常包装为 "
+            "EffectError，可主动 raise EffectError 提示。\n"
+            "重叠转场回调 fn(out_frame, in_frame, u, ctx)：ctx 另有 after_segment,before_segment，"
+            "无 effect_index/effect_type/segment_index。\n"
+            "lint 与 render --dry-run 加载模块校验 callable 存在，不调逐帧回调；"
+            "渲染/预览执行本地 Python 代码，仅运行可信计划；段内不能同时写 matte。\n"
+            "预览：cutlens preview plan.json --segment 1 --frames 48,300 --json"
+            "（或 --count 6 --sheet pre.jpg），ctx 与正式渲染一致。"
+        ),
+    },
     "music": {
         "summary": "render 配乐混音/替换/duck 选项",
         "text": (

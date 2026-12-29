@@ -2106,8 +2106,30 @@ def speech(
     typer.echo(format_speech_md(payload))
 
 
+def _active_budget_limit(ctx: Any = None) -> int:
+    """当前生效的输出预算字符数（含 --max-output 覆盖；关闭预算时按默认 6000）。"""
+    limit: int | None = None
+    if ctx is not None:
+        with contextlib.suppress(Exception):
+            command = getattr(ctx.find_root(), "command", None)
+            override = getattr(command, "_budget_override", None)
+            if isinstance(override, int):
+                limit = override
+    if limit is None:
+        limit = _output_budget.resolve_budget_limit()
+    if limit <= 0:
+        limit = _output_budget.DEFAULT_BUDGET_CHARS
+    return limit
+
+
+def _brief_output_target(ctx: Any = None) -> int:
+    """--brief 紧凑输出的字符目标：预算内留 2 字符余量（换行）。"""
+    return max(200, _active_budget_limit(ctx) - 2)
+
+
 @app.command()
 def shots(
+    ctx: typer.Context,
     videos: Annotated[
         list[str] | None,
         typer.Argument(help="视频路径或 video_id（可多个；--all 时可省略）"),
@@ -2124,6 +2146,17 @@ def shots(
         typer.Option(
             "--summary",
             help="瘦身速览：章摘要 + 一行一镜 + 章级拼图路径/快切点（先读拼图再回单帧）",
+        ),
+    ] = False,
+    brief: Annotated[
+        bool,
+        typer.Option(
+            "--brief",
+            help=(
+                "紧凑简报（优先于 --summary）：文本每视频几行；配合 --json 输出精简 JSON"
+                "（video_id/时长/镜头数/每镜起止+动量/快切点/章拼图路径），"
+                "4 视频也压在默认输出预算内（纯开关）"
+            ),
         ),
     ] = False,
     all_videos: Annotated[
@@ -2169,16 +2202,21 @@ def shots(
     读图默认先读每章一张拼图（4–12 格、烧时间码），小字/表情/刀口核验再回单帧；
     带「⚠与Xs重复·可跳过读图」的镜头不用读；快切点见 scene_cuts_t。
     单视频输出保持旧结构；多个 VIDEO 或 --all 输出批量 results（单进程完成，避免
-    循环启动 10 次进程）。批量 --json 每项含完整 table；想省上下文用 --summary。
+    循环启动 10 次进程）。批量 --json 每项含完整 table；想省上下文用 --summary 或 --brief
+    （--brief 对 --json 也生效：4 视频精简结构压在默认 6000 字符预算内，不再落盘）。
     示例：cutlens shots 我的视频.mp4 -w .\ws --summary；cutlens shots --all --summary
-    示例：cutlens shots id1 id2 --json --no-storyboard
+    示例：cutlens shots id1 id2 id3 id4 --json --brief --no-storyboard
     """
     from cutlens.index import FrameIndex
     from cutlens.progress import Progress, estimate_shots_line
     from cutlens.shots import (
         build_shot_table,
+        build_shots_batch_brief_payload,
+        build_shots_brief_payload,
         format_shot_table_md,
         format_shot_table_summary,
+        format_shots_batch_brief_text_fit,
+        format_shots_brief_text_fit,
         shot_table_json,
     )
 
@@ -2246,10 +2284,23 @@ def shots(
                 typer.secho(f"导出失败：{e}", fg=typer.colors.RED, err=True)
             raise typer.Exit(1) from e
         if as_json:
-            if fields is None:
+            if brief:
+                _emit_json(
+                    build_shots_brief_payload(
+                        table, max_chars=_brief_output_target(ctx)
+                    ),
+                    fields,
+                )
+            elif fields is None:
                 typer.echo(shot_table_json(table))
             else:
                 _emit_json(json.loads(shot_table_json(table)), fields)
+        elif brief:
+            typer.echo(
+                format_shots_brief_text_fit(
+                    table, max_chars=_brief_output_target(ctx)
+                )
+            )
         elif summary:
             typer.echo(format_shot_table_summary(table))
         else:
@@ -2275,7 +2326,7 @@ def shots(
             results.append(
                 {"video_id": video_id, "ok": True, "table": json.loads(shot_table_json(table))}
             )
-            if not as_json:
+            if not as_json and not brief:
                 block = (
                     format_shot_table_summary(table)
                     if summary
@@ -2291,23 +2342,37 @@ def shots(
                     "error": {"code": "SHOTS_FAILED", "message": str(e)},
                 }
             )
-            if not as_json:
+            if not as_json and not brief:
                 blocks.append(f"===== {raw_video}（失败）=====\n导出失败：{e}")
     progress.finish(
         f"批量镜头表：成功 {len(results) - failures} / 共 {len(results)}（失败 {failures}）"
     )
     ok = failures == 0
     if as_json:
-        _emit_json(
-            {
-                "schema_version": 1,
-                "ok": ok,
-                "count": len(results),
-                "succeeded": len(results) - failures,
-                "failed": failures,
-                "results": results,
-            },
-            fields,
+        if brief:
+            _emit_json(
+                build_shots_batch_brief_payload(
+                    results, max_chars=_brief_output_target(ctx)
+                ),
+                fields,
+            )
+        else:
+            _emit_json(
+                {
+                    "schema_version": 1,
+                    "ok": ok,
+                    "count": len(results),
+                    "succeeded": len(results) - failures,
+                    "failed": failures,
+                    "results": results,
+                },
+                fields,
+            )
+    elif brief:
+        typer.echo(
+            format_shots_batch_brief_text_fit(
+                results, max_chars=_brief_output_target(ctx)
+            )
         )
     else:
         typer.echo("\n\n".join(blocks))
@@ -2868,13 +2933,25 @@ def render(
             "--verify",
             help=(
                 "渲染后自动验收：对成片跑 qc（等价 qc out.mp4 --expected-edl out.mp4.cuts.json"
-                " -w ws，含 audio_check）与 flow-check；结果写入输出 JSON 的 verify 块"
+                " -w ws，含 audio_check）与 flow-check；flow 配方按 plan 顶层 style 自动映射"
+                "（standard→high-energy、long_take/story→long-take、full_clip 抑制 A2 长度警告），"
+                "--flow-recipe 可覆盖；结果写入输出 JSON 的 verify 块"
                 "（qc/flow_check/failed）并在文本输出加 1-2 行摘要；verify.failed=true"
                 "（qc 有 error 或 flow-check 得分 <7）时 JSON ok=false、成片保留但"
                 "退出码 3（渲染失败仍为 1）；纯开关，--dry-run 下不渲染故跳过验收"
             ),
         ),
     ] = False,
+    flow_recipe: Annotated[
+        str | None,
+        typer.Option(
+            "--flow-recipe",
+            help=(
+                "render --verify 的 flow-check 评分配方（覆盖按 plan style 的自动映射；"
+                "可选 high-energy / long-take / warm-story / vlog-quick，未知配方退 2）"
+            ),
+        ),
+    ] = None,
     brief: Annotated[
         bool,
         typer.Option(
@@ -2929,6 +3006,27 @@ def render(
             if e.hint:
                 typer.secho(f"提示：{e.hint}", err=True)
         raise typer.Exit(2) from None
+    if flow_recipe is not None:
+        from cutlens.recipes import BUILTIN_RECIPES, get_recipe
+
+        try:
+            get_recipe(flow_recipe)
+        except KeyError:
+            message = (
+                f"未知配方：{flow_recipe}"
+                f"（可选 {' / '.join(sorted(BUILTIN_RECIPES))}）"
+            )
+            hint = "用 cutlens recipe list 查看全部内置配方"
+            if as_json:
+                _emit_json_error("FLOW_RECIPE_INVALID", message, hint)
+            else:
+                typer.secho(
+                    f"参数错误（FLOW_RECIPE_INVALID）：{message}",
+                    fg=typer.colors.RED,
+                    err=True,
+                )
+                typer.secho(f"提示：{hint}", err=True)
+            raise typer.Exit(2) from None
     if not plan_file.is_file():
         typer.secho(
             f"计划文件不存在：{plan_file}（计划由 AI 写，或先 cutlens auto <视频> -w {workspace} 生成草稿）",
@@ -3133,7 +3231,9 @@ def render(
     )
     verify_block: dict[str, Any] | None = None
     if verify:
-        verify_block = run_verify(made, ws=ws, plan=plan)
+        verify_block = run_verify(
+            made, ws=ws, plan=plan, recipe_name=flow_recipe
+        )
     verify_failed = bool(verify_block and verify_block.get("failed"))
     if as_json:
         from cutlens.video import probe_video
@@ -4266,6 +4366,7 @@ def _result_fail(
 
 @result_app.command("show")
 def result_show_cmd(
+    ctx: typer.Context,
     path: Annotated[str, typer.Argument(help="已落盘输出文件路径（JSON 或文本）")],
     fields: Annotated[
         str | None,
@@ -4306,12 +4407,23 @@ def result_show_cmd(
         str | None,
         typer.Option("--grep", help="仅文本：按子串匹配行（命中数默认 20，可配合 --limit/--offset）"),
     ] = None,
+    brief: Annotated[
+        bool,
+        typer.Option(
+            "--brief",
+            help=(
+                "仅 JSON：对选中值输出紧凑摘要（对象数组→每项标量字段截断+计数+item_keys；"
+                "对象→标量字段+嵌套集合长度/路径），受输出预算约束（纯开关）"
+            ),
+        ),
+    ] = False,
 ) -> None:
     r"""选择性读取落盘输出：默认只显示结构/开头摘要，再用 --fields/--path/--limit 或 head/tail/lines/grep 取片段。
 
     示例：cutlens result show "<file>" --json
     示例：cutlens result show "<file>" --fields video_id,segments.start_t --json
     示例：cutlens result show "<file>" --path segments --limit 5 --offset 0 --json
+    示例：cutlens result show "<file>" --path results --brief --json
     示例：cutlens result show "<file>.txt" --head 40
     示例：cutlens result show "<file>.txt" --grep "候选" --limit 20
     """
@@ -4327,6 +4439,8 @@ def result_show_cmd(
             tail=tail,
             lines=lines,
             grep=grep,
+            brief=brief,
+            max_chars=_brief_output_target(ctx),
         )
     except _output_budget.ResultError as exc:
         _result_fail(as_json, exc.code, exc.message, exc.hint, exc.exit_code)

@@ -22,7 +22,7 @@ SR = 22050
 A1_SILENCE_RMS = 10 ** (-50.0 / 20.0)
 
 
-def _rms_at(src: Path, t: float, window: float = 0.25) -> float:
+def rms_at(src: Path, t: float, window: float = 0.25) -> float:
     ffmpeg, _ = require_ffmpeg()
     proc = subprocess.run(
         [
@@ -57,6 +57,17 @@ def _rms_at(src: Path, t: float, window: float = 0.25) -> float:
     return float(np.sqrt(np.mean((data.astype(np.float32) / 32768.0) ** 2)))
 
 
+_rms_at = rms_at  # 旧私有名兼容别名；新调用方请用 rms_at 或 flow-check JSON seams
+
+
+def _rms_db(rms: float) -> float | None:
+    if rms < 0:
+        return None
+    if rms <= 1e-12:
+        return -120.0
+    return round(max(-120.0, 20.0 * math.log10(rms)), 2)
+
+
 def flow_check(
     rendered: Path,
     *,
@@ -65,8 +76,11 @@ def flow_check(
     jump_db: float = 6.0,
     ws: Any = None,
     video_id: str | None = None,
+    style: str | None = None,
+    suppress_a2_length: bool = False,
 ) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
+    seam_metrics: list[dict[str, Any]] = []
     score = 10
     recipe = get_recipe(recipe_name)
 
@@ -165,6 +179,20 @@ def flow_check(
 
         def _check_seam(boundary: float, left: float, right: float) -> None:
             nonlocal score
+            seg_no = _seam_seg_no(boundary)
+            jump = (
+                None
+                if left < 0 or right < 0
+                else round(abs(20 * math.log10((right + 1e-9) / (left + 1e-9))), 2)
+            )
+            seam = {
+                "t": round(boundary, 3),
+                "seg": seg_no,
+                "left_db": _rms_db(left),
+                "right_db": _rms_db(right),
+                "jump_db": jump,
+            }
+            seam_metrics.append(seam)
             if opening_guard > 0 and boundary < opening_guard - 1e-9:
                 return
             if left < 0 or right < 0:
@@ -173,7 +201,6 @@ def flow_check(
             right_silent = right < A1_SILENCE_RMS
             if left_silent and right_silent:
                 return
-            seg_no = _seam_seg_no(boundary)
             if left_silent or right_silent:
                 direction = "静音→有声" if left_silent else "有声→静音"
                 finding: dict[str, Any] = {
@@ -247,14 +274,14 @@ def flow_check(
                     right_win = min(0.25, max(0.02, float(nxt["end"]) - right_start))
                     _check_seam(
                         out_left,
-                        _rms_at(rendered, left_start, window=left_win),
-                        _rms_at(rendered, right_start, window=right_win),
+                        rms_at(rendered, left_start, window=left_win),
+                        rms_at(rendered, right_start, window=right_win),
                     )
                 else:
                     _check_seam(
                         out_left,
-                        _rms_at(rendered, max(0.0, out_left - 0.3)),
-                        _rms_at(rendered, out_right + 0.05),
+                        rms_at(rendered, max(0.0, out_left - 0.3)),
+                        rms_at(rendered, out_right + 0.05),
                     )
         else:
             acc = head_black_dur
@@ -262,42 +289,43 @@ def flow_check(
                 acc += float(segs[i]["end_t"]) - float(segs[i]["start_t"])
                 _check_seam(
                     acc,
-                    _rms_at(rendered, max(0.0, acc - 0.3)),
-                    _rms_at(rendered, acc + 0.05),
+                    rms_at(rendered, max(0.0, acc - 0.3)),
+                    rms_at(rendered, acc + 0.05),
                 )
 
         # 2) 节奏 vs 配方（含重叠时按成片 parts 的段内主区间算，不把重叠窗算进单段时长）
-        lo, hi = recipe.shot_sec
-        for i, s in enumerate(segs, start=1):
-            dur = float(s["end_t"]) - float(s["start_t"])
-            span = seg_out_spans[i - 1] if i - 1 < len(seg_out_spans) else None
-            out_t = round(span[0], 3) if span is not None else float(s["start_t"])
-            if has_overlap_parts and span is not None:
-                dur = float(span[1]) - float(span[0])
-            if dur > hi * 1.5:
-                findings.append(
-                    {
-                        "level": "warn",
-                        "rule": "A2",
-                        "t": float(s["start_t"]),
-                        "out_t": out_t,
-                        "seg": i,
-                        "message": f"段 {i} {dur:.1f}s 明显拖沓（配方上限 {hi}s），节奏会掉",
-                    }
-                )
-                score -= 1
-            elif dur < lo * 0.5:
-                findings.append(
-                    {
-                        "level": "warn",
-                        "rule": "A2",
-                        "t": float(s["start_t"]),
-                        "out_t": out_t,
-                        "seg": i,
-                        "message": f"段 {i} {dur:.1f}s 过碎（配方下限 {lo}s），观众跟不上",
-                    }
-                )
-                score -= 1
+        if not suppress_a2_length:
+            lo, hi = recipe.shot_sec
+            for i, s in enumerate(segs, start=1):
+                dur = float(s["end_t"]) - float(s["start_t"])
+                span = seg_out_spans[i - 1] if i - 1 < len(seg_out_spans) else None
+                out_t = round(span[0], 3) if span is not None else float(s["start_t"])
+                if has_overlap_parts and span is not None:
+                    dur = float(span[1]) - float(span[0])
+                if dur > hi * 1.5:
+                    findings.append(
+                        {
+                            "level": "warn",
+                            "rule": "A2",
+                            "t": float(s["start_t"]),
+                            "out_t": out_t,
+                            "seg": i,
+                            "message": f"段 {i} {dur:.1f}s 明显拖沓（配方上限 {hi}s），节奏会掉",
+                        }
+                    )
+                    score -= 1
+                elif dur < lo * 0.5:
+                    findings.append(
+                        {
+                            "level": "warn",
+                            "rule": "A2",
+                            "t": float(s["start_t"]),
+                            "out_t": out_t,
+                            "seg": i,
+                            "message": f"段 {i} {dur:.1f}s 过碎（配方下限 {lo}s），观众跟不上",
+                        }
+                    )
+                    score -= 1
 
     score = max(0, score)
     recipe_hint: str | None = None
@@ -307,7 +335,8 @@ def flow_check(
     ):
         recipe_hint = (
             f"提示：当前按「{recipe.title}」阈值判定；慢节奏/长对白片可加 "
-            "--recipe warm-story 重评（只改评分，不改片）"
+            "--recipe warm-story，长镜头/完整过程保留可加 --recipe long-take "
+            "重评（只改评分，不改片）"
         )
     verdict = f"流畅度 {score}/10：" + (
         f"{len(findings)} 项待修" if findings else "未发现明显跳变或节奏问题"
@@ -318,7 +347,9 @@ def flow_check(
         "verdict": verdict,
         "recipe": recipe.name,
         "recipe_title": recipe.title,
+        "style": style,
         "recipe_hint": recipe_hint,
+        "seams": seam_metrics,
         "findings": findings,
     }
 
