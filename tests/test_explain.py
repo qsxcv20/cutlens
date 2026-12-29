@@ -20,6 +20,7 @@ REQUIRED_TOPICS = (
     "mask_focus",
     "planar_replace",
     "custom",
+    "fxkit",
     "music",
     "qc",
     "subtitles",
@@ -180,6 +181,39 @@ def test_explain_key_topics_cover_real_parameters():
         "preview",
     ):
         assert key in custom_text, key
+
+    fxkit_text = explain.TOPICS["fxkit"]["text"]
+    for key in (
+        '"type":"custom"',
+        '"preset":"ripple"',
+        "cutlens.fxpresets",
+        '"params"',
+        "ctx[\"params\"]",
+        "ripple",
+        "shake",
+        "zoom_pulse",
+        "flash",
+        "vignette",
+        "grain",
+        "rgb_split",
+        "glitch",
+        "soft_glow",
+        "amplitude_px",
+        "strength",
+        "envelope",
+        "vignette_mask",
+        "blend_screen",
+        "to_uint8",
+        "fx list",
+        "fx new",
+        "preview",
+        "--preset",
+        "--json",
+        "--segment",
+        "--frames",
+    ):
+        assert key in fxkit_text, key
+    assert "未知预设" in fxkit_text and "可选名" in fxkit_text
 
     music_text = explain.TOPICS["music"]["text"]
     for opt in (

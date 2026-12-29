@@ -5,7 +5,7 @@ description: '视频剪辑 CLI cutlens：AI 当导演，本地向量索引/镜�
 
 # cutlens — 给 AI Agent 当手剪辑的 CLI
 
-省 token 顺序：本地先算（向量/场记）→ 少往返（批量命令）→ 输出瘦身（`--brief`/`--fields`/`--summary`）→ 未改段不重看；参数先 `cutlens explain --list`（13 主题，省去读整篇 help）。
+省 token 顺序：本地先算（向量/场记）→ 少往返（批量命令）→ 输出瘦身（`--brief`/`--fields`/`--summary`）→ 未改段不重看；参数先 `cutlens explain --list`（14 主题，省去读整篇 help）。
 
 ## 五条硬规矩（优先于快捷示例）
 
@@ -23,7 +23,7 @@ Kimi Code / Windows：`cutlens --json | python` 设 `PYTHONUTF8=1`（或 `python
 
 ## 省 token 工作流
 
-1. **查参数**：`cutlens explain --list`（13 主题）；`cutlens explain <topic>`（`--json` 给 `{ok,topic,text}`）；写 `custom` 先看 `explain custom`，别翻源码。
+1. **查参数**：`cutlens explain --list`（14 主题）；`cutlens explain <topic>`（`--json` 给 `{ok,topic,text}`）；`custom` 看 `explain custom`，预设看 `explain fxkit`/`fx list`，`fx new` 出脚手架。
 2. **入库+理解（唯一一次语义理解）**：
    - `prep VIDEO... -w ws --json` 一次 analyze+节拍+镜头表+故事板+音频导出（单源 `analyze VIDEO -w ws --fps 1`），记下 `video_id`。
    - 画面：`shots <vid> -w ws --summary`（只看摘要；多视频/预算紧用 `--brief`，`--json --brief` 精简不落盘）+ 章级故事板（`Read`）；长静止/照片流加 `--stable`；细节才回单帧。长段用 `sheet <vid> --range START-END --fps F -w ws`。**每批图立刻 `read-log`**。
@@ -44,14 +44,14 @@ Kimi Code / Windows：`cutlens --json | python` 设 `PYTHONUTF8=1`（或 `python
 ## 需要记住的边界
 
 - 重叠转场 `transition_after:{"overlap":0.6,"effect":"slide"}`（真实重叠、成片净缩短；字符串素材 id 是独立插片不缩短）；段内 `effects`（`mask_focus`/`planar_replace`/`custom`，时间相对段源入点秒）；最后一段不能重叠。仍不可组合：同段 effects×matte、matte 段参与重叠、透明导出×重叠/effects/片头尾淡黑。
-- `mask_focus` 关键参数：`shape/width/height/center/keyframes/keyframe_mode(per_segment|global|continuous)/outside_opacity/outside_color/halo_*/rim_*/feather/fade_in/fade_out/pulse/invert/strength/radius/text/font/font_size/image`；`planar_replace`：`image` 必填、`track` JSON（4×[x,y] 或扁平 8 数，须凸四边形，归一 TL→TR→BR→BL）或省略走自动色键（默认绿 `#008000`、`hue_range 45`、`min_saturation 0.25`、`min_value 0.25`、`min_area_fraction 0.001`、`smooth_window 5`）、`expand/feather/background/fit/padding/image_offset/frame_offset`。完整参数 `explain mask_focus|planar_replace|custom`。
+- `mask_focus` 关键参数：`shape/width/height/center/keyframes/keyframe_mode(per_segment|global|continuous)/outside_opacity/outside_color/halo_*/rim_*/feather/fade_in/fade_out/pulse/invert/strength/radius/text/font/font_size/image`；`planar_replace`：`image` 必填、`track` JSON（4×[x,y] 或扁平 8 数，须凸四边形，归一 TL→TR→BR→BL）或省略走自动色键（默认绿 `#008000`、`hue_range 45`、`min_saturation 0.25`、`min_value 0.25`、`min_area_fraction 0.001`、`smooth_window 5`）、`expand/feather/background/fit/padding/image_offset/frame_offset`。段内 `custom` 可写 `preset` 简写（见 `fx list`；不能同写 `module/callable`；仅段内）。参数 `explain mask_focus|planar_replace|custom|fxkit`。
 - 字幕只烧录进画面，cue 时间一律**成片秒**；只支持 SRT（`.ass` 报错）；`--dry-run` 预检字幕告警。抠像 `matte` 视频走缓存、图片直接出 RGBA PNG；plan 里 `render` 只读缓存。详见 `references/matte-subtitles.md`。
 - `qc` 的 `--range` 同时限制视觉检查（硬切/黑场/期望剪点/内部剪点）与 `audio_check`（范围外 skip `range`）；顶层 `audio` 统计与时长仍全片。中段黑场是 warn，期望时长/剪点不符是 error。`qc --expected-edl cuts.json` 自动跳过 overlap/transition/black 与 `fade_in` 窗（black_head 之后）/`fade_out` 窗，`internal_cuts` 按内部剪点核对（不计 UNEXPECTED/缺失）；未匹配尖峰按 parts 映射到源内部帧跳变时归 `cuts.check.source_internal` 并移出 `extra`（不报 `UNEXPECTED_CUT`；需 `-w`+带源映射 parts，否则旧行为）；含 `parts` 时默认做 `audio_check`（多窗中位、阈值 0.45、`--no-audio-check` 关、`--audio-lag-ms` 默认 40）。
 - `repeats`：本地全量逐帧帧对帧（无固定窗口），默认 `--min-frames 2`、`--frame-threshold 0.95`、`--threshold 0.985`、`--min-gap 1.0`、`--max-candidates 10`；plan 候选带 `cross_segment`/`left_segment`/`right_segment`，`--only-cross-segment` 只看跨段；`source_overlaps` 单独报告。详见 `references/commands.md`。
 
 ## references（按需读）
 
-- `references/commands.md`：命令参数/JSON 字段/退出码/示例；`explain` 13 主题（含 custom）、render `--preflight/--verify`、cuts.json v3、plan diff、qc audio_check/source_internal、repeats、特效/planar_replace/custom、输出预算与 `result`。
+- `references/commands.md`：命令参数/JSON 字段/退出码/示例；`explain` 14 主题（含 custom/fxkit）、render `--preflight/--verify`、cuts.json v3、plan diff、qc audio_check/source_internal、repeats、特效/planar_replace/custom、输出预算与 `result`。
 - `references/matte-subtitles.md`：matte（视频蒙版缓存 + 图片 RGBA PNG）与 subtitles 完整参数、错误码、透明导出限制。
 - `references/pitfalls.md`：口径/增量纪律/时间码/帧补偿/BGM duck 与 target-lufs/头尾淡入黑场/planar_replace/preview/ASR/repeats/输出预算/Kimi Code 环境/纯开关坑。
 - `references/cc0-music.md`：可商用/CC0 配乐来源、许可核对、下载后 `asset import -k music` 或 `--music` + `music inspect`。

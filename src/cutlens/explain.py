@@ -126,6 +126,32 @@ TOPICS: dict[str, dict[str, str]] = {
             "（或 --count 6 --sheet pre.jpg），ctx 与正式渲染一致。"
         ),
     },
+    "fxkit": {
+        "summary": "自定义特效预设简写与 fxkit 起步",
+        "text": (
+            "段内预设简写（无需写模块）：\n"
+            '{"type":"custom","start_t":0,"end_t":1.5,"params":{"preset":"ripple","amplitude_px":12}}\n'
+            "preset 自动解析为 module=cutlens.fxpresets、callable=预设名；"
+            "不能与 module/callable 同写；其余键原样进 ctx[\"params\"] 传给预设函数；"
+            "未知预设报错并列出可选名。\n"
+            "9 个预设（cutlens fx list 看说明/默认值，--json 全量）："
+            "ripple(center,amplitude_px,wavelength_px,speed_hz,chroma_px,shimmer,falloff,peak_t)；"
+            "shake(amplitude_px,frequency_hz,seed,rotation_deg)；"
+            "zoom_pulse(amount,cycles_hz,count,center,phase)；"
+            "flash(color,strength,peak_t,attack,release,easing)；"
+            "vignette(strength,radius,softness,color)；"
+            "grain(strength,seed,colorful)；"
+            "rgb_split(amount_px,direction)；"
+            "glitch(intensity,seed,band_height_px,rgb_shift_px)；"
+            "soft_glow(radius_px,strength,threshold)。\n"
+            "fxkit 工具（自写插件 from cutlens import fxkit）：easing/smoothstep/envelope、"
+            "coords、sample_bilinear/remap/warp、shift/translate/scale、radial_weight/"
+            "vignette_mask/linear_gradient、parse_color/blend_add/blend_screen、noise/to_uint8。\n"
+            "工作流：cutlens fx list → cutlens fx new myfx.py [--preset ripple] 生成插件 → "
+            "把输出片段写进计划 effects → "
+            "cutlens preview plan.json --segment 1 --frames 48,300 --json 预览。"
+        ),
+    },
     "music": {
         "summary": "render 配乐混音/替换/duck 选项",
         "text": (

@@ -46,7 +46,7 @@
 ### 这一轮为省 Token 做了什么（2026-12-28 优化）
 
 - **文档瘦身**：5 份技能文档 103,655 → 45,290 字符（UTF-8 字节 160KB → 53KB，−67%）；去掉批次变更史与重复段。
-- **`cutlens explain <topic>`**：13 个主题的紧凑参考（每条 ≤ 1200 字符），替代读 46k 字符 commands.md / 翻源码（如 `explain mask_focus` 948 字节；含 `explain custom` 自定义段内特效接口）。
+- **`cutlens explain <topic>`**：14 个主题的紧凑参考（每条 ≤ 1200 字符），替代读 46k 字符 commands.md / 翻源码（如 `explain mask_focus` 948 字节；含 `explain custom` 自定义段内特效接口、`explain fxkit`）。
 - **`--brief` 精简输出档**：`render`/`qc`/`lint` 的文本与 `--json` 缩到核心键（render brief ≈350B、qc brief ≈200B，原 2.5–4.8KB）。
 - **`render --preflight --verify` 一键流程**：一次调用跑完 lint + repeats + dry-run 预检 → 渲染 → qc（含 `audio_check`）+ flow-check，替代 5–6 次工具往返；brief JSON 约 1.2KB。
 - **原生 `fade_in` / `black_head`**：消除“翻 44KB render.py 找淡入实现”一类源码挖掘（旧 taskB R3 单轮 7.05M → 新版 1.15M）。
@@ -419,6 +419,7 @@ uv run cutlens render plan.json -o final.mp4 -w .\ws --music bgm.mp3 --music-vol
   - `shape=text`：`text`（支持 `\n`）、`font`（相对计划目录的字体路径或系统候选；默认候选 Windows msyh.ttc/simhei.ttf、macOS PingFang、Linux Noto，最终回退 Pillow 默认字体）、`font_size`（px，默认 140，按渲染时字号栅格化后缩放到 `width` 框）、`line_spacing`（字号比，默认 .08）。文字/图片蒙版自动按 `width` 等比缩放居中（`height` 给定时等比内接）。
   - `shape=image`：`image`（相对计划目录路径）；有透明通道用 alpha，否则用灰度亮度（白=聚焦）。
 - **`custom`**（插件）：`{"type":"custom","params":{"module":"fx_plugin.py","callable":"apply", ...任意参数...}}`。`module` 为相对 `plan_path` 目录的 `.py`（先在计划目录找同名点分模块文件/包，再按已安装模块导入；相对路径但未知 plan_path 报错）；`callable` 默认 `apply`。转场用 `fn(out_frame, in_frame, u, ctx)`、段内用 `fn(frame, t, u, ctx)`，返回 numpy uint8 RGB 同尺寸帧；参数可从 `ctx["params"]` 读。**安全边界：插件会在渲染时执行本地 Python 代码，只应运行可信计划**。`dry-run`/`lint` 只做浅校验（模块可加载、callable 存在、字体/图片文件存在），不执行逐帧回调；渲染时回调抛异常或返回非 uint8/错形状会转成含模块与 callable 名的中文 `PlanError`，清理半成品 part，不留残缺成片。
+- **M81/M82 特效**：新增 `cutlens.fxkit`（18 工具 + `HELP`）与 `cutlens.fxpresets`（9 个段内预设 + `PRESETS`）；段内 `custom` 可写 `preset` 简写（解析为 `cutlens.fxpresets`/预设名；不能同写 `module/callable`；仅段内）；新增 `fx list|new`、`explain fxkit`（详见 commands.md）。
 
 #### 7.3 编排、元数据与错误契约
 
@@ -437,7 +438,7 @@ uv run cutlens render plan.json -o final.mp4 -w .\ws --music bgm.mp3 --music-vol
 - **720p 基准**（合成 1920×1080@25fps 源 → cutlens 画布 1280×720；脚本/产物在 `%TEMP%`，未碰真实工作区）：
   - 重叠：三段各 1.2s、`shrink_swap` 0.6s + `slide`(direction=left, motion_blur=2) 0.4s → 计划 65 帧/2.6s；实测 ffprobe 65 帧、容器 2.623s（AAC 尾垫约 23ms，与旧成片同口径）、frame_mismatch=0、cuts 的 parts/overlaps/cuts 与 dry-run 逐项相等；渲染 4.07s（含 4 个 part 的 x264/AAC 编码、15 帧 shrink_swap PIL 合成、10 帧滑屏运动模糊、concat、音频均衡），dry-run 0.012s。抽帧目检：两张圆角小卡+暖金边+暖深暗背景；滑屏中点左侧蓝场滑出带接缝阴影、右侧绿场滑入带运动模糊过渡，正常。
   - 段内：红场 1.0s + 心形 `mask_focus`（keyframes 0.28→0.62 宽、fade_in/out .1s、outside_opacity .045/`#140c08`、halo_blur 18、rim_blur 3）→ 25 帧；实测 25 帧、容器 1.023s、frame_mismatch=0、cuts 的 effects 与 dry-run 逐项相等；渲染 5.52s（720p 光晕/描边逐帧高斯模糊是主要耗时）、dry-run 0.004s。抽帧目检：红心+暖金光晕+深暖背景正常（单色素材无纹理，实际素材会保留心形内画面细节）。
-- **已知边界/未做**：重叠/effects 仍不与 `matte` 同段/参与重叠（同段 effects×matte、matte 段参与任何重叠都明确 `PlanError`/R9 error）；透明通道导出仍不支持重叠/effects；透明单段直出仍走旧路径（cuts 增空 `overlaps/effects`）。**第 11 批已补齐**（见第 8 节）：effects×相邻重叠、`--snap-beats/--snap-motion`×重叠/effects 已放开；`review` 无 cuts.json 时按 render 同源规则推导 parts/overlaps/effects；`flow-check` 跳过跨 overlap 的 A1 比较并夹取样窗；`qc --expected-edl` 兼容 render cuts.json。仍无：自定义插件沙箱/超时/资源隔离（本地可信脚本）、GPU 加速、预置滤镜库（内建之外走 custom 回调）；第 15 批已补独立特效预览命令 `preview`（见第 12.1 节）；`flow-check` 无 cuts.json 时仍退回旧接缝逻辑。
+- **已知边界/未做**：重叠/effects 仍不与 `matte` 同段/参与重叠（同段 effects×matte、matte 段参与任何重叠都明确 `PlanError`/R9 error）；透明通道导出仍不支持重叠/effects；透明单段直出仍走旧路径（cuts 增空 `overlaps/effects`）。**第 11 批已补齐**（见第 8 节）：effects×相邻重叠、`--snap-beats/--snap-motion`×重叠/effects 已放开；`review` 无 cuts.json 时按 render 同源规则推导 parts/overlaps/effects；`flow-check` 跳过跨 overlap 的 A1 比较并夹取样窗；`qc --expected-edl` 兼容 render cuts.json。仍无：自定义插件沙箱/超时/资源隔离（本地可信脚本）、GPU 加速（预置滤镜库见 M81/M82 `fxpresets`）；第 15 批已补独立特效预览命令 `preview`（见第 12.1 节）；`flow-check` 无 cuts.json 时仍退回旧接缝逻辑。
 
 ### 8) 第 11 批（M1–M4）：特效×重叠×吸附通用化 / review·flowcheck·qc 重叠感知 / `--fields` / `plan diff` 快照
 

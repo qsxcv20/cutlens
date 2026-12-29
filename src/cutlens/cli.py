@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import keyword
 import math
 import sys
 from pathlib import Path
@@ -4468,6 +4469,347 @@ def result_list_cmd(
     except _output_budget.ResultError as exc:
         _result_fail(as_json, exc.code, exc.message, exc.hint, exc.exit_code)
     typer.echo(rendered)
+
+
+fx_app = typer.Typer(
+    add_completion=False,
+    help=(
+        "自定义特效起步：fx list 列出 fxpresets 预设与 fxkit 工具；"
+        "fx new 生成可直接挂进计划 effects 的 custom 插件文件。"
+    ),
+)
+app.add_typer(fx_app, name="fx")
+
+_FX_PLAN_TEMPLATE = {
+    "type": "custom",
+    "start_t": 0,
+    "end_t": 1.5,
+}
+_FX_RESERVED_GLOBALS = frozenset({"fxkit", "fxpresets", "np", "PRESET", "DEFAULTS"})
+
+
+def _fx_fail(as_json: bool, code: str, message: str, hint: str = "", exit_code: int = 2) -> None:
+    if as_json:
+        _emit_json_error(code, message, hint)
+    else:
+        typer.secho(f"fx 失败[{code}]：{message}", fg=typer.colors.RED, err=True)
+        if hint:
+            typer.secho(f"提示：{hint}", fg=typer.colors.YELLOW, err=True)
+    raise typer.Exit(exit_code)
+
+
+def _fx_catalog() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    from cutlens import fxkit, fxpresets
+
+    presets = [
+        {
+            "name": name,
+            "summary": spec["summary"],
+            "params": {
+                key: {"default": meta["default"], "doc": meta["doc"]}
+                for key, meta in spec["params"].items()
+            },
+        }
+        for name, spec in fxpresets.PRESETS.items()
+    ]
+    helpers = [{"name": name, "doc": doc} for name, doc in fxkit.HELP.items()]
+    return presets, helpers
+
+
+def _fx_fmt_default(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _fx_format_list_text(
+    presets: list[dict[str, Any]], helpers: list[dict[str, str]]
+) -> str:
+    lines = [
+        (
+            f"特效预设 {len(presets)} 个（计划写 "
+            '{"type":"custom","params":{"preset":"<名称>",...}}，其余键进 ctx["params"]）：'
+        )
+    ]
+    for item in presets:
+        lines.append(f"- {item['name']}：{item['summary']}")
+        bits = [
+            f"{key}={_fx_fmt_default(meta['default'])}（{meta['doc']}）"
+            for key, meta in item["params"].items()
+        ]
+        lines.append("  参数：" + "；".join(bits))
+    lines.append(
+        f"fxkit 工具 {len(helpers)} 个（自写插件 from cutlens import fxkit；详见 cutlens fx list --json）："
+    )
+    for h in helpers:
+        lines.append(f"- {h['name']}：{h['doc']}")
+    lines.append(
+        "起步：cutlens fx list --json → cutlens fx new myfx.py [--preset ripple] → "
+        "把输出片段写进计划 effects → cutlens preview plan.json --segment 1 --frames 48,300 --json"
+    )
+    return "\n".join(lines)
+
+
+@fx_app.command("list")
+def fx_list(
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="输出单行 JSON（schema_version/ok/presets/helpers；纯开关）",
+        ),
+    ] = False,
+    fields: FieldsOpt = None,
+) -> None:
+    """列出特效预设（名称/说明/参数默认值与说明）和 fxkit 工具（名称/说明）。
+
+    示例：cutlens fx list
+    示例：cutlens fx list --json --fields presets.name,presets.summary,helpers.name
+    """
+    presets, helpers = _fx_catalog()
+    if as_json:
+        _emit_json(
+            {
+                "schema_version": 1,
+                "ok": True,
+                "presets": presets,
+                "helpers": helpers,
+            },
+            fields,
+        )
+        return
+    typer.echo(_fx_format_list_text(presets, helpers))
+
+
+def _fx_plan_snippet(module_name: str, callable_name: str) -> dict[str, Any]:
+    return {
+        **_FX_PLAN_TEMPLATE,
+        "params": {"module": module_name, "callable": callable_name},
+    }
+
+
+def _fx_preset_plugin_source(
+    preset_name: str, callable_name: str, module_name: str
+) -> str:
+    from cutlens.fxpresets import PRESETS
+
+    spec = PRESETS[preset_name]
+    defaults = "\n".join(
+        f"    {key!r}: {meta['default']!r},"
+        for key, meta in spec["params"].items()
+    )
+    plan_line = json.dumps(
+        _fx_plan_snippet(module_name, callable_name),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return (
+        f'"""自定义段内特效（cutlens fx new 生成）：封装预设 {preset_name}。\n\n'
+        f"说明：{spec['summary']}\n"
+        "用法：计划 effects 写\n"
+        f"  {plan_line}\n"
+        "DEFAULTS 是预设参数默认值（可直接改）；计划 params 里的同名键会覆盖它们。\n"
+        "契约：fn(frame, t, u, ctx) -> uint8 RGB (H, W, 3) 同尺寸帧。\n"
+        '"""\n\n'
+        "from __future__ import annotations\n\n"
+        "import cutlens.fxkit as fxkit  # noqa: F401 - 自写效果时可复用 fxkit 工具\n"
+        "import cutlens.fxpresets as fxpresets\n\n"
+        f"PRESET = {preset_name!r}\n\n"
+        "DEFAULTS = {\n"
+        f"{defaults}\n"
+        "}\n\n\n"
+        f"def {callable_name}(frame, t, u, ctx):\n"
+        f'    """{preset_name} 预设封装：合并 DEFAULTS 与计划 params 后调用 fxpresets.{preset_name}。"""\n'
+        "    ctx = dict(ctx or {})\n"
+        "    params = dict(DEFAULTS)\n"
+        '    params.update(ctx.get("params") or {})\n'
+        '    ctx["params"] = params\n'
+        f"    out = fxpresets.{preset_name}(frame, t, u, ctx)\n"
+        "    # 想叠加自写效果时可用 fxkit（shift/scale/vignette_mask/blend_screen…），例如：\n"
+        '    # return fxkit.shift(out, dx=2.0 * fxkit.envelope(t, float(ctx.get("duration") or 0.0)))\n'
+        "    return out\n"
+    )
+
+
+def _fx_skeleton_plugin_source(callable_name: str, module_name: str) -> str:
+    plan_line = json.dumps(
+        _fx_plan_snippet(module_name, callable_name),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return (
+        '"""自定义段内特效骨架（cutlens fx new 生成）。\n\n'
+        "契约：fn(frame, t, u, ctx) -> uint8 RGB (H, W, 3) 同尺寸帧。\n"
+        'ctx["params"] 是计划 params；ctx["duration"] 是效果时长（秒）；t 为效果内秒数。\n'
+        "用法：计划 effects 写\n"
+        f"  {plan_line}\n"
+        "可用工具（from cutlens import fxkit）：easing/smoothstep/envelope、coords、\n"
+        "sample_bilinear/remap/warp、shift/translate/scale、radial_weight/vignette_mask/\n"
+        "linear_gradient、parse_color/blend_add/blend_screen、noise/to_uint8。\n"
+        '"""\n\n'
+        "from __future__ import annotations\n\n"
+        "import numpy as np\n\n"
+        "import cutlens.fxkit as fxkit\n\n\n"
+        f"def {callable_name}(frame, t, u, ctx):\n"
+        '    """示例：包络驱动的横向平移 + 轻微暗角；改函数体实现自己的效果。"""\n'
+        "    ctx = dict(ctx or {})\n"
+        '    p = ctx.get("params") or {}\n'
+        '    duration = float(ctx.get("duration") or 0.0)\n'
+        '    shift_px = float(p.get("shift_px", 12.0))\n'
+        '    strength = float(p.get("strength", 0.6))\n'
+        "    env = fxkit.envelope(t, duration)\n"
+        "    out = fxkit.shift(frame, dx=shift_px * strength * env, dy=0.0)\n"
+        "    if strength > 0.0 and env > 0.0:\n"
+        "        h, w = out.shape[:2]\n"
+        "        mask = fxkit.vignette_mask(w, h, radius=0.6, softness=0.5)\n"
+        "        k = (mask * 0.25 * strength * env)[..., None]\n"
+        "        out = fxkit.to_uint8(out.astype(np.float32) * (1.0 - k))\n"
+        "    return out\n"
+    )
+
+
+@fx_app.command("new")
+def fx_new(
+    output: Annotated[Path, typer.Argument(help="要生成的 custom 插件 .py 路径")],
+    preset: Annotated[
+        str | None,
+        typer.Option(
+            "--preset",
+            help="基于 fxpresets 预设生成封装（如 ripple；省略则生成 fxkit 骨架）",
+        ),
+    ] = None,
+    callable_name: Annotated[
+        str,
+        typer.Option("--callable", help="生成的段内回调函数名（默认 apply）"),
+    ] = "apply",
+    force: Annotated[
+        bool, typer.Option("--force", help="覆盖已存在的文件（纯开关）")
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="输出单行 JSON（path/module/callable/preset/plan/snippet；纯开关）",
+        ),
+    ] = False,
+) -> None:
+    """生成 custom 插件起步文件（import cutlens.fxkit；--preset 封装 fxpresets 预设）。
+
+    生成文本包含可粘贴进计划的 effects 片段；已有文件需 --force 才覆盖；
+    未知预设/文件已存在等错误输出结构化 code（JSON 模式）并以退出码 2 结束。
+    示例：cutlens fx new myfx.py
+    示例：cutlens fx new ripple_fx.py --preset ripple --callable apply --json
+    示例：cutlens fx new myfx.py --force
+    """
+    from cutlens import fxpresets
+
+    preset_name: str | None = None
+    if preset is not None:
+        key = str(preset).strip().lower().replace("-", "_")
+        if key not in fxpresets.PRESETS:
+            _fx_fail(
+                as_json,
+                "FX_PRESET_UNKNOWN",
+                f"未知特效预设 {preset!r}（可选 {'/'.join(fxpresets.PRESETS)}）",
+                "用 cutlens fx list 查看预设名与参数",
+                2,
+            )
+        preset_name = key
+    fn_name = str(callable_name).strip()
+    if (
+        not fn_name
+        or not fn_name.isidentifier()
+        or keyword.iskeyword(fn_name)
+        or fn_name.startswith("_")
+        or fn_name in _FX_RESERVED_GLOBALS
+    ):
+        _fx_fail(
+            as_json,
+            "FX_BAD_CALLABLE",
+            f"--callable 不是合法函数名：{callable_name!r}",
+            "用字母/数字/下划线且不以数字或下划线开头，例如 --callable apply",
+            2,
+        )
+    out_path = Path(output).expanduser()
+    if out_path.exists() and out_path.is_dir():
+        _fx_fail(
+            as_json,
+            "FX_OUTPUT_INVALID",
+            f"输出路径是一个目录：{out_path}",
+            "给一个 .py 文件名，例如 cutlens fx new myfx.py",
+            2,
+        )
+    if out_path.suffix == "":
+        out_path = out_path.with_name(out_path.name + ".py")
+    elif out_path.suffix.lower() != ".py":
+        _fx_fail(
+            as_json,
+            "FX_OUTPUT_INVALID",
+            f"插件输出必须是 .py 文件：{output}",
+            "例如 cutlens fx new myfx.py",
+            2,
+        )
+    if out_path.exists() and out_path.is_dir():
+        _fx_fail(
+            as_json,
+            "FX_OUTPUT_INVALID",
+            f"输出路径是一个目录：{out_path}",
+            "给一个 .py 文件名，例如 cutlens fx new myfx.py",
+            2,
+        )
+    if out_path.exists() and not force:
+        _fx_fail(
+            as_json,
+            "FX_FILE_EXISTS",
+            f"文件已存在：{out_path}（未覆盖）",
+            "加 --force 覆盖，或换一个输出路径",
+            2,
+        )
+    module_name = out_path.name
+    source = (
+        _fx_preset_plugin_source(preset_name, fn_name, module_name)
+        if preset_name is not None
+        else _fx_skeleton_plugin_source(fn_name, module_name)
+    )
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(source, encoding="utf-8")
+        resolved = out_path.resolve()
+    except OSError as e:
+        _fx_fail(
+            as_json,
+            "FX_WRITE_FAILED",
+            f"写入插件失败：{out_path}（{type(e).__name__}: {e}）",
+            "检查输出目录是否存在且可写",
+            1,
+        )
+    plan = _fx_plan_snippet(module_name, fn_name)
+    snippet = json.dumps(plan, ensure_ascii=False, separators=(",", ":"))
+    if as_json:
+        _emit_json(
+            {
+                "schema_version": 1,
+                "ok": True,
+                "path": str(resolved),
+                "output": str(resolved),
+                "module": module_name,
+                "callable": fn_name,
+                "preset": preset_name,
+                "plan": plan,
+                "snippet": snippet,
+                "plan_snippet": snippet,
+            }
+        )
+        return
+    typer.echo(f"已生成自定义特效插件：{resolved}")
+    typer.echo("计划里这样用（module 相对计划目录；计划在别处时改成相对路径）：")
+    typer.echo(snippet)
+    if preset_name is not None:
+        typer.echo(
+            f"基于预设 {preset_name}：DEFAULTS 可调默认参数，计划 params 同名键会覆盖；"
+            "参数说明见 cutlens fx list"
+        )
+    else:
+        typer.echo("示例骨架用 fxkit 的 envelope + shift + vignette_mask；按需改函数体。")
+    typer.echo("预览效果：cutlens preview plan.json --segment 1 --frames 48,300 --json")
 
 
 @app.command()

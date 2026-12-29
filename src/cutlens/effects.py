@@ -30,6 +30,9 @@
 自定义插件：{"type": "custom", "params": {"module": "fx.py", "callable": "apply", ...}}
 module 相对计划目录（.py 文件）或已安装模块名；转场回调 fn(out_frame, in_frame, u, ctx)
 返回 RGB uint8 同尺寸帧；段内回调 fn(frame, t, u, ctx) 返回同尺寸帧。
+段内预设简写：{"type": "custom", "params": {"preset": "ripple", "amplitude_px": 12}}
+（无需 module/callable）自动规范为 module="cutlens.fxpresets"、callable=预设名，
+其余键原样进 ctx["params"] 传给预设函数；preset 与 module/callable 互斥。
 自定义插件会在渲染时执行本地 Python 代码，只应运行可信的计划。
 """
 
@@ -514,7 +517,7 @@ def normalize_effect_spec(
     if kind == "transition":
         etype = TRANSITION_ALIASES.get(etype, etype)
         if etype == "custom":
-            return _normalize_custom(params, what)
+            return _normalize_custom(params, what, kind="transition")
         if etype not in TRANSITION_TYPES:
             raise EffectError(
                 f"{what}: 未知转场类型 {etype!r}（内建：{'/'.join(TRANSITION_TYPES)}；"
@@ -524,7 +527,7 @@ def normalize_effect_spec(
     if kind == "segment":
         etype = SEGMENT_ALIASES.get(etype, etype)
         if etype == "custom":
-            return _normalize_custom(params, what)
+            return _normalize_custom(params, what, kind="segment")
         if etype not in SEGMENT_TYPES:
             raise EffectError(
                 f"{what}: 未知段内效果类型 {etype!r}（内建：{'/'.join(SEGMENT_TYPES)}；"
@@ -536,17 +539,78 @@ def normalize_effect_spec(
     raise EffectError(f"未知特效种类：{kind}")
 
 
-def _normalize_custom(params: dict[str, Any], what: str) -> EffectSpec:
+_PRESET_MODULE = "cutlens.fxpresets"
+
+
+def _normalize_preset_name(preset: Any, what: str) -> str:
+    from cutlens.fxpresets import PRESETS
+
+    names = "/".join(PRESETS)
+    if not isinstance(preset, str) or not preset.strip():
+        raise EffectError(f"{what}: custom 的 params.preset 必须是非空预设名（可选 {names}）")
+    key = preset.strip().lower().replace("-", "_")
+    if key not in PRESETS:
+        raise EffectError(
+            f"{what}: 未知特效预设 {preset!r}（可选 {names}；"
+            "查看参数用 cutlens fx list）"
+        )
+    return key
+
+
+def _normalize_custom(
+    params: dict[str, Any], what: str, *, kind: str = "segment"
+) -> EffectSpec:
     p = dict(params)
     module = p.get("module")
+    preset = p.get("preset")
+    if preset is not None:
+        has_module = (isinstance(module, str) and bool(module.strip())) or (
+            module is not None and not isinstance(module, str)
+        )
+        if has_module:
+            raise EffectError(
+                f"{what}: custom 的 params.preset 不能与 params.module 同时写"
+                "（preset 是简写，自动用 cutlens.fxpresets；二选一）"
+            )
+        fn_override = p.get("callable")
+        if fn_override is not None and not (
+            isinstance(fn_override, str) and not fn_override.strip()
+        ):
+            raise EffectError(
+                f"{what}: custom 的 params.preset 不能与 params.callable 同时写"
+                "（callable 固定为预设名，如 preset=ripple → callable=ripple）"
+            )
+        if kind != "segment":
+            raise EffectError(
+                f"{what}: params.preset 仅用于段内 effects（fxpresets 为段内特效）；"
+                "转场 custom 请写 params.module/callable"
+            )
+        preset_name = _normalize_preset_name(preset, what)
+        p.pop("preset", None)
+        p.pop("callable", None)
+        p["module"] = _PRESET_MODULE
+        p["callable"] = preset_name
+        return EffectSpec("custom", p)
     if not isinstance(module, str) or not module.strip():
-        raise EffectError(f"{what}: custom 需要 params.module（相对计划目录的 .py 文件或模块名）")
+        raise EffectError(
+            f"{what}: custom 需要 params.module（相对计划目录的 .py 文件或模块名）"
+            "或 params.preset（现成预设，cutlens fx list 查看）"
+        )
     fn_name = p.get("callable", "apply")
     if not isinstance(fn_name, str) or not fn_name.strip():
         raise EffectError(f"{what}: custom 的 params.callable 必须是非空字符串")
     p["module"] = module.strip()
     p["callable"] = fn_name.strip()
     return EffectSpec("custom", p)
+
+
+def _custom_spec_with_preset(
+    effect: EffectSpec, *, kind: str, what: str = "自定义特效"
+) -> EffectSpec:
+    """兼容未经 normalize_effect_spec 的 EffectSpec(preset=...)：就地解析成 fxpresets。"""
+    if effect.type == "custom" and effect.params.get("preset") is not None:
+        return _normalize_custom(dict(effect.params), what, kind=kind)
+    return effect
 
 
 def normalize_overlap_spec(raw: Any, *, index: int) -> OverlapSpec:
@@ -729,6 +793,7 @@ def load_custom_callable(
 ) -> Callable[..., Any]:
     if effect.type != "custom":
         raise EffectError("load_custom_callable 只接受 custom 效果")
+    effect = _custom_spec_with_preset(effect, kind=kind)
     module = str(effect.params.get("module") or "")
     fn_name = str(effect.params.get("callable") or "apply")
     mod = _load_module(module, plan_dir)
@@ -1615,6 +1680,7 @@ def resolve_transition_hook(
 ) -> Callable[..., np.ndarray]:
     """返回 fn(out_frame, in_frame, u, ctx) -> uint8 RGB；自定义插件在调用期校验输出。"""
     if effect.type == "custom":
+        effect = _custom_spec_with_preset(effect, kind="transition", what=what)
         fn = load_custom_callable(effect, plan_dir, kind="transition")
 
         def custom(out_frame: np.ndarray, in_frame: np.ndarray, u: float, ctx: dict[str, Any]) -> np.ndarray:
@@ -1652,6 +1718,7 @@ def resolve_segment_hook(
 ) -> Callable[..., np.ndarray]:
     """返回 fn(frame, t, u, ctx) -> uint8 RGB；自定义插件在调用期校验输出。"""
     if effect.type == "custom":
+        effect = _custom_spec_with_preset(effect, kind="segment", what=what)
         fn = load_custom_callable(effect, plan_dir, kind="segment")
 
         def custom(frame: np.ndarray, t: float, u: float, ctx: dict[str, Any]) -> np.ndarray:
