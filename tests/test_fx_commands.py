@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from typer.testing import CliRunner
 
-from cutlens import explain, fxkit, fxpresets
+from cutlens import agentout, explain, fxkit, fxpresets
 from cutlens.cli import app
 from cutlens.effects import (
     EffectError,
@@ -1059,6 +1059,101 @@ def test_lint_rejects_chain_missing_steps_and_bad_explicit(tmp_path):
     assert code2 == 3
     assert "未知参数 amplitude" in messages2 and "amplitude_px" in messages2
     assert "wavelength_px" in messages2
+
+
+def test_lint_brief_keeps_full_preset_validation_messages(tmp_path):
+    typo = _write_preset_plan(
+        tmp_path,
+        "brief_typo.json",
+        "v.mp4",
+        [{"preset": "ripple", "amplitude": 12}],
+    )
+    res = runner.invoke(
+        app, ["lint", str(typo), "--style", "full_clip", "--json", "--brief"]
+    )
+    assert res.exit_code == 3, res.output
+    assert len(res.stdout.splitlines()) == 1
+    data = json.loads(res.stdout)
+    assert set(data) == {"ok", "errors", "warnings", "suppressed"}
+    assert data["ok"] is False and data["warnings"] == []
+    msg = data["errors"][0]["message"]
+    assert set(data["errors"][0]) == {"code", "message"}
+    assert data["errors"][0]["code"] == "R9"
+    assert len(msg) > agentout.BRIEF_MESSAGE_MAX
+    assert len(msg) <= agentout.BRIEF_LINT_MESSAGE_MAX
+    assert msg == (
+        "段 1 effects[1]：预设 ripple：未知参数 amplitude"
+        "（可用：center, amplitude_px, wavelength_px, speed_hz,"
+        " chroma_px, shimmer, falloff, peak_t）"
+    )
+
+    full = runner.invoke(app, ["lint", str(typo), "--style", "full_clip", "--json"])
+    assert full.exit_code == 3
+    assert len(res.stdout) <= len(full.stdout)
+    brief_text = runner.invoke(
+        app, ["lint", str(typo), "--style", "full_clip", "--brief"]
+    )
+    assert brief_text.exit_code == 3
+    lines = brief_text.stdout.strip().splitlines()
+    assert lines == ["lint ok=false errors=1 warnings=0 suppressed=0"]
+
+    nested = _write_preset_plan(
+        tmp_path,
+        "brief_chain_nested.json",
+        "v.mp4",
+        [
+            {
+                "preset": "chain",
+                "steps": [{"preset": "chain", "params": {"steps": [{"preset": "grain"}]}}],
+            }
+        ],
+    )
+    nested_res = runner.invoke(
+        app, ["lint", str(nested), "--style", "full_clip", "--json", "--brief"]
+    )
+    assert nested_res.exit_code == 3, nested_res.output
+    nested_msg = json.loads(nested_res.stdout)["errors"][0]["message"]
+    assert len(nested_msg) <= agentout.BRIEF_LINT_MESSAGE_MAX
+    assert nested_msg == (
+        "段 1 effects[1]：预设 chain 参数 steps[0] 禁止嵌套 chain："
+        "步骤 preset 不能再是 chain（请展开子步骤，可选 "
+        "ripple/shake/zoom_pulse/flash/vignette/grain/rgb_split/glitch/soft_glow）"
+    )
+    assert nested_msg.endswith("soft_glow）")
+
+    unknown_sub = _write_preset_plan(
+        tmp_path,
+        "brief_chain_unknown.json",
+        "v.mp4",
+        [{"preset": "chain", "steps": [{"preset": "sparkle"}]}],
+    )
+    unknown_res = runner.invoke(
+        app, ["lint", str(unknown_sub), "--style", "full_clip", "--json", "--brief"]
+    )
+    assert unknown_res.exit_code == 3, unknown_res.output
+    unknown_msg = json.loads(unknown_res.stdout)["errors"][0]["message"]
+    assert unknown_msg == (
+        "段 1 effects[1]：预设 chain 参数 steps[0] 未知预设 'sparkle'"
+        "（可选 ripple/shake/zoom_pulse/flash/vignette/grain/rgb_split/glitch/soft_glow）"
+    )
+
+    too_long = _write_preset_plan(
+        tmp_path,
+        "brief_too_long.json",
+        "v.mp4",
+        [{"preset": "ripple", "amplitude_px": "x" * 250}],
+    )
+    long_res = runner.invoke(
+        app, ["lint", str(too_long), "--style", "full_clip", "--json", "--brief"]
+    )
+    assert long_res.exit_code == 3, long_res.output
+    long_msg = json.loads(long_res.stdout)["errors"][0]["message"]
+    assert len(long_msg) == agentout.BRIEF_LINT_MESSAGE_MAX
+    assert long_msg.endswith("…")
+    long_full = runner.invoke(
+        app, ["lint", str(too_long), "--style", "full_clip", "--json"]
+    )
+    assert len(json.loads(long_full.stdout)["findings"][0]["message"]) > len(long_msg)
 
 
 def test_preview_accepts_chain_and_rejects_bad_chain_step(tmp_path):

@@ -132,7 +132,7 @@ def test_lint_brief_text_json_default_and_size(tmp_path):
     assert len(data["warnings"]) == agentout.BRIEF_ITEM_LIMIT
     for item in data["warnings"]:
         assert set(item) == {"code", "message"}
-        assert len(item["message"]) <= 80
+        assert len(item["message"]) <= agentout.BRIEF_LINT_MESSAGE_MAX
     assert len(brief_json.stdout) <= len(full_json.stdout) / 3
 
     # 抑制计数（long_take 抑制节奏建议）
@@ -176,7 +176,7 @@ def test_lint_brief_keeps_error_exit_code_and_codes(tmp_path):
     data = json.loads(brief_json.stdout)
     assert data["ok"] is False
     assert data["errors"] and data["errors"][0]["code"] == "R10"
-    assert len(data["errors"][0]["message"]) <= 80
+    assert len(data["errors"][0]["message"]) <= agentout.BRIEF_LINT_MESSAGE_MAX
 
     # 默认输出仍保留旧字段
     full_json = _invoke(["lint", plan, "--json"])
@@ -552,21 +552,28 @@ def test_brief_unit_builders_truncate_and_shape():
     assert len(agentout.clip_text("字" * 200)) == 80
     assert agentout.clip_text("字" * 200).endswith("…")
     assert agentout.clip_text("短") == "短"
+    assert agentout.BRIEF_LINT_MESSAGE_MAX == 200
 
-    long_msg = "错" * 200
+    preset_msg = "段 1 effects[1]：" + "预设 " + "字" * 140
+    assert len(preset_msg) > 80 and len(preset_msg) <= 200
+    long_msg = "错" * 300
     report = SimpleNamespace(
         errors=[
             SimpleNamespace(rule=f"E{i}", message=long_msg) for i in range(12)
         ],
         warnings=[
-            SimpleNamespace(rule=f"W{i}", message=long_msg) for i in range(12)
+            SimpleNamespace(rule=f"W{i}", message=preset_msg) for i in range(12)
         ],
         suppressed=[SimpleNamespace(rule="R1", message="x")] * 3,
     )
     lint = agentout.build_lint_brief(report)
     assert lint["ok"] is False
     assert len(lint["errors"]) == 8 and len(lint["warnings"]) == 8
-    assert all(len(i["message"]) <= 80 for i in lint["errors"])
+    assert all(
+        len(i["message"]) <= agentout.BRIEF_LINT_MESSAGE_MAX for i in lint["errors"]
+    )
+    assert all(i["message"].endswith("…") for i in lint["errors"])
+    assert all(i["message"] == preset_msg for i in lint["warnings"])
     assert all(set(i) == {"code", "message"} for i in lint["errors"])
     assert lint["suppressed"] == 3
 
@@ -591,7 +598,8 @@ def test_brief_unit_builders_truncate_and_shape():
     }
     qc = agentout.build_qc_brief(qc_payload)
     assert len(qc["issues"]) == 8
-    assert all(len(i["message"]) <= 80 for i in qc["issues"])
+    assert all(len(i["message"]) == 80 and i["message"].endswith("…") for i in qc["issues"])
+    assert all(len(i["message"]) <= agentout.BRIEF_MESSAGE_MAX for i in qc["issues"])
     assert all(set(i) == {"code", "message"} for i in qc["issues"])
     assert qc["audio_check"] == {
         "status": "fail",

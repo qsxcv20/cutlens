@@ -120,6 +120,7 @@ def project_payload(
 # ── --brief 紧凑输出（render/qc/lint 的文本与 JSON 核心键）──────────────
 
 BRIEF_MESSAGE_MAX = 80
+BRIEF_LINT_MESSAGE_MAX = 200
 BRIEF_ITEM_LIMIT = 8
 
 
@@ -315,7 +316,12 @@ def _lint_finding_items(findings: Any) -> list[dict[str, str]]:
         else:
             code = getattr(finding, "rule", "")
             message = getattr(finding, "message", "")
-        items.append({"code": str(code or ""), "message": clip_text(message)})
+        items.append(
+            {
+                "code": str(code or ""),
+                "message": clip_text(message, BRIEF_LINT_MESSAGE_MAX),
+            }
+        )
     return items
 
 
